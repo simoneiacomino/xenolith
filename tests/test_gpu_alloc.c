@@ -4,6 +4,9 @@
 #define zeDriverGetExtensionProperties test_zeDriverGetExtensionProperties
 #define zeDeviceGetModuleProperties test_zeDeviceGetModuleProperties
 #define zeDeviceGetComputeProperties test_zeDeviceGetComputeProperties
+#define zeDeviceGetProperties test_zeDeviceGetProperties
+#define zeModuleDestroy test_zeModuleDestroy
+#define zeKernelDestroy test_zeKernelDestroy
 #define zeModuleCreate test_zeModuleCreate
 #define zeKernelCreate test_zeKernelCreate
 #define zeKernelSetGroupSize test_zeKernelSetGroupSize
@@ -74,8 +77,8 @@ ze_result_t ZE_APICALL test_zeMemFree(ze_context_handle_t context, void *p) {
 }
 
 static ze_device_module_flags_t module_flags = ZE_DEVICE_MODULE_FLAG_FP16;
-static uint32_t dpas_flags, subgroup = 16, group_size = 256;
-static unsigned module_loads, kernel_loads;
+static uint32_t dpas_flags, block_flags, subgroup = 16, group_size = 256;
+static unsigned module_loads, kernel_loads, modules_destroyed, kernels_destroyed;
 static ze_result_t module_result;
 #ifdef ZE_DEVICE_COMPUTE_DOTPRODUCT_PROPERTIES_EXT_NAME
 static ze_device_compute_dotproduct_ext_properties_t dotproduct;
@@ -97,6 +100,8 @@ ze_result_t ZE_APICALL test_zeDeviceGetComputeProperties(
         ze_device_handle_t device, ze_device_compute_properties_t *out) {
     assert(device && out->stype == ZE_STRUCTURE_TYPE_DEVICE_COMPUTE_PROPERTIES);
     out->maxTotalGroupSize = out->maxGroupSizeX = group_size;
+    out->maxGroupCountZ = 16;
+    out->maxSharedLocalMemory = 128;
     out->numSubGroupSizes = 1;
     out->subGroupSizes[0] = subgroup;
 #ifdef ZE_DEVICE_COMPUTE_DOTPRODUCT_PROPERTIES_EXT_NAME
@@ -111,28 +116,47 @@ ze_result_t ZE_APICALL test_zeDeviceGetComputeProperties(
     return ZE_RESULT_SUCCESS;
 }
 
+ze_result_t ZE_APICALL test_zeDeviceGetProperties(
+        ze_device_handle_t device, ze_device_properties_t *out) {
+    assert(device && out->stype == ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES);
+    xe_intel_device_flags *block = out->pNext;
+    assert(block && block->stype == XE_INTEL_BLOCK_ARRAY_PROPERTIES);
+    block->flags = block_flags;
+    out->vendorId = 0x8086;
+    out->deviceId = 0x64a0; // Lunar Lake, deliberately different from Panther Lake.
+    return ZE_RESULT_SUCCESS;
+}
+
 ze_result_t ZE_APICALL test_zeModuleCreate(
         ze_context_handle_t context, ze_device_handle_t device,
         const ze_module_desc_t *desc, ze_module_handle_t *out,
         ze_module_build_log_handle_t *log) {
     assert(context && device && desc->format == ZE_MODULE_FORMAT_IL_SPIRV && log);
-    assert(desc->pInputModule == _binary_xenolith_f16_spv_start);
-    assert(desc->inputSize > 0 && !*desc->pBuildFlags);
+    if (module_loads == 0) {
+        assert(desc->pInputModule == _binary_xenolith_f16_spv_start && !*desc->pBuildFlags);
+    } else {
+        assert(module_loads == 1 && desc->pInputModule == _binary_xenolith_attention_spv_start);
+        assert(!strcmp(desc->pBuildFlags, xe_three_stage_build_flags));
+    }
+    assert(desc->inputSize > 0);
     *out = (ze_module_handle_t)(uintptr_t)++module_loads;
     return module_result;
 }
 
 ze_result_t ZE_APICALL test_zeKernelCreate(
         ze_module_handle_t module, const ze_kernel_desc_t *desc, ze_kernel_handle_t *out) {
-    const char *names[] = {"xe_f16_q4_dense", "xe_f16_q4_descriptors", "xe_f16_descriptor_args"};
-    assert(module && kernel_loads < 3 && !strcmp(desc->pKernelName, names[kernel_loads]));
+    const char *names[] = {
+        "xe_f16_q4_dense", "xe_f16_q4_descriptors", "xe_f16_descriptor_args",
+        "qk", "softmax", "pv"
+    };
+    assert(module && kernel_loads < 6 && !strcmp(desc->pKernelName, names[kernel_loads]));
     *out = (ze_kernel_handle_t)(uintptr_t)++kernel_loads;
     return ZE_RESULT_SUCCESS;
 }
 
 ze_result_t ZE_APICALL test_zeKernelSetGroupSize(
         ze_kernel_handle_t kernel, uint32_t x, uint32_t y, uint32_t z) {
-    assert(kernel && x == 64 && y == 1 && z == 1);
+    assert(kernel && x == ((uintptr_t)kernel == 5 ? 256u : 64u) && y == 1 && z == 1);
     return ZE_RESULT_SUCCESS;
 }
 
@@ -140,6 +164,18 @@ ze_result_t ZE_APICALL test_zeKernelGetProperties(
         ze_kernel_handle_t kernel, ze_kernel_properties_t *out) {
     assert(kernel && out->stype == ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES);
     out->requiredSubgroupSize = 16;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t ZE_APICALL test_zeModuleDestroy(ze_module_handle_t module) {
+    assert((uintptr_t)module == 2 && kernels_destroyed == 3);
+    modules_destroyed++;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t ZE_APICALL test_zeKernelDestroy(ze_kernel_handle_t kernel) {
+    assert((uintptr_t)kernel == 4 + kernels_destroyed);
+    kernels_destroyed++;
     return ZE_RESULT_SUCCESS;
 }
 
@@ -295,6 +331,36 @@ static void prefill_capabilities(ze_driver_handle_t driver) {
     xe_gpu_init_f16(&e, reason);
     assert(e.gpu.f16_module && e.gpu.f16_dense && e.gpu.f16_grouped && e.gpu.f16_args);
     assert(module_loads == 1 && kernel_loads == 3);
+
+    e.context = 8192;
+    xe_three_stage_init(&e, &available, &compute, NULL);
+    assert(!e.gpu.three_stage.module && module_loads == 1);
+    group_size = 256;
+    assert(!xe_gpu_f16_unavailable(&e.gpu, &available, &compute));
+    xe_three_stage_init(&e, &available, &compute, NULL);
+    assert(!e.gpu.three_stage.module && module_loads == 1);
+    extension(1, XE_INTEL_BLOCK_ARRAY_EXTENSION);
+    extension_count = 2;
+    xe_gpu_read_extensions(&e.gpu, &available);
+    assert(available.block_array);
+    block_flags = XE_INTEL_BLOCK_LOAD;
+    xe_three_stage_init(&e, &available, &compute, NULL);
+    assert(!e.gpu.three_stage.module && module_loads == 1);
+    block_flags |= XE_INTEL_BLOCK_STORE;
+    e.context = 4095;
+    xe_three_stage_init(&e, &available, &compute, NULL);
+    assert(!e.gpu.three_stage.module && module_loads == 1);
+    e.context = 8192;
+    xe_three_stage_init(&e, &available, &compute, NULL);
+    assert(!e.gpu.three_stage.module && module_loads == 1);
+    unsigned before = calls, before_free = frees;
+    e.gpu.max_mem_alloc_size = limit = 256u * 1024 * 1024;
+    xe_three_stage_init(&e, &available, &compute, NULL);
+    assert(e.gpu.three_stage.module && module_loads == 2 && kernel_loads == 6);
+    assert(calls == before + 2 && allocated_size == limit);
+    assert(e.gpu.three_stage.scratch_bytes == limit);
+    xe_three_stage_destroy(&e);
+    assert(frees == before_free + 2 && modules_destroyed == 1 && kernels_destroyed == 3);
 }
 
 int main(void) {

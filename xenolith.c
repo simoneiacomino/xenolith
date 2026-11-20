@@ -180,6 +180,35 @@ typedef struct {
     int32_t res;
 } xe_merge;
 
+enum {
+    XE_THREE_STAGE_MIN_KEYS = 4096,
+    XE_THREE_STAGE_MAX_KEYS = 8192,
+    XE_THREE_STAGE_SHORT_ROWS = 16,
+    XE_THREE_STAGE_LONG_ROWS = 512,
+    XE_THREE_STAGE_ALIGNMENT = 64
+};
+
+typedef enum {
+    XE_STAGE_ELIGIBLE,
+    XE_STAGE_NO_MODULE,
+    XE_STAGE_MODE,
+    XE_STAGE_ROWS,
+    XE_STAGE_KEYS,
+    XE_STAGE_ALIGNMENT,
+    XE_STAGE_SCRATCH,
+    XE_STAGE_COW,
+    XE_STAGE_DISPATCH_COUNT
+} xe_three_stage_dispatch;
+
+typedef struct {
+    ze_module_handle_t module;
+    ze_kernel_handle_t kernels[3];
+    float *score;
+    float *probability;
+    size_t scratch_bytes; /* Per surface. */
+    uint64_t calls[XE_STAGE_DISPATCH_COUNT];
+} xe_three_stage;
+
 typedef struct {
     ze_driver_handle_t driver;
     ze_device_handle_t device;
@@ -192,6 +221,7 @@ typedef struct {
     ze_kernel_handle_t f16_dense, f16_grouped, f16_args;
     uint64_t f16_dense_calls, common_dense_calls;
     uint64_t f16_grouped_calls, common_grouped_calls;
+    xe_three_stage three_stage;
     ze_kernel_handle_t prefill_rms_scale;
     ze_kernel_handle_t prefill_norm_q8;
     ze_kernel_handle_t prefill_q4q8_n32;
@@ -412,6 +442,8 @@ extern const unsigned char _binary_xenolith_gpu_spv_start[];
 extern const unsigned char _binary_xenolith_gpu_spv_end[];
 extern const unsigned char _binary_xenolith_f16_spv_start[];
 extern const unsigned char _binary_xenolith_f16_spv_end[];
+extern const unsigned char _binary_xenolith_attention_spv_start[];
+extern const unsigned char _binary_xenolith_attention_spv_end[];
 
 static _Noreturn void xe_ze_fatal(const char *operation, ze_result_t result) {
     xe_fatal("%s failed: 0x%x", operation, result);
@@ -631,6 +663,10 @@ void xe_vision_free_shared(xe_engine *e, void *pointer) {
 #define XE_INTEL_MODULE_DP_EXTENSION "ZE_intel_experimental_device_module_dp_properties"
 #define XE_INTEL_MODULE_DP_PROPERTIES ((ze_structure_type_t)0x00030013)
 #define XE_INTEL_DP_FLAG_DPAS ZE_BIT(1)
+#define XE_INTEL_BLOCK_ARRAY_EXTENSION "ZE_intel_experimental_device_block_array_properties"
+#define XE_INTEL_BLOCK_ARRAY_PROPERTIES ((ze_structure_type_t)0x00030007)
+#define XE_INTEL_BLOCK_STORE ZE_BIT(0)
+#define XE_INTEL_BLOCK_LOAD ZE_BIT(1)
 
 typedef struct {
     ze_structure_type_t stype;
@@ -640,6 +676,7 @@ typedef struct {
 
 typedef struct {
     int dpas;
+    int block_array;
 #ifdef ZE_DEVICE_COMPUTE_DOTPRODUCT_PROPERTIES_EXT_NAME
     int dotproduct;
 #endif
@@ -666,6 +703,8 @@ static void xe_gpu_read_extensions(xe_gpu *gpu, xe_gpu_extensions *available) {
 #endif
         if (strcmp(name, XE_INTEL_MODULE_DP_EXTENSION) == 0)
             available->dpas = 1;
+        if (strcmp(name, XE_INTEL_BLOCK_ARRAY_EXTENSION) == 0)
+            available->block_array = 1;
 #ifdef ZE_DEVICE_COMPUTE_DOTPRODUCT_PROPERTIES_EXT_NAME
         if (strcmp(name, ZE_DEVICE_COMPUTE_DOTPRODUCT_PROPERTIES_EXT_NAME) == 0)
             available->dotproduct = 1;
@@ -795,6 +834,88 @@ static void xe_gpu_destroy_module(ze_module_handle_t module,
     xe_ze_check("zeModuleDestroy XMX", zeModuleDestroy(module));
 }
 
+static const char xe_three_stage_build_flags[] = "-cl-intel-256-GRF-per-thread";
+
+static size_t xe_three_stage_scratch_bytes(int rows, int keys) {
+    return (size_t)XE_Q_HEADS * rows * keys * sizeof(float);
+}
+
+static const char *xe_three_stage_unavailable(
+        xe_engine *e, const xe_gpu_extensions *extensions,
+        const ze_device_compute_properties_t *compute, const char *matrix_reason) {
+    if (matrix_reason) return matrix_reason;
+    if (compute->maxTotalGroupSize < 256 || compute->maxGroupSizeX < 256)
+        return "workgroup-256";
+    if (compute->maxGroupCountZ < XE_Q_HEADS ||
+        compute->maxSharedLocalMemory < 2 * 16 * sizeof(float))
+        return "softmax-or-head-grid-limits";
+    if (!extensions->block_array) return "2d-block-io";
+
+    xe_intel_device_flags block = {.stype = XE_INTEL_BLOCK_ARRAY_PROPERTIES};
+    ze_device_properties_t properties = {
+        .stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES, .pNext = &block
+    };
+    xe_ze_check("zeDeviceGetProperties three-stage attention",
+                zeDeviceGetProperties(e->gpu.device, &properties));
+    const uint32_t required = XE_INTEL_BLOCK_LOAD | XE_INTEL_BLOCK_STORE;
+    if ((block.flags & required) != required) return "2d-block-io";
+    if (e->vocab_only || e->context < XE_THREE_STAGE_MIN_KEYS) return "context";
+    return NULL;
+}
+
+static void xe_three_stage_init(xe_engine *e, const xe_gpu_extensions *extensions,
+                                 const ze_device_compute_properties_t *compute,
+                                 const char *matrix_reason) {
+    xe_three_stage *stage = &e->gpu.three_stage;
+    const char *reason = xe_three_stage_unavailable(e, extensions, compute, matrix_reason);
+    if (!reason) {
+        int keys = e->context < XE_THREE_STAGE_MAX_KEYS ? e->context : XE_THREE_STAGE_MAX_KEYS;
+        size_t bytes = xe_three_stage_scratch_bytes(XE_THREE_STAGE_LONG_ROWS, keys / 16 * 16);
+        if (bytes > e->gpu.max_mem_alloc_size && e->gpu.relaxed_limits == XE_RELAXED_NONE)
+            bytes = (size_t)e->gpu.max_mem_alloc_size & ~(size_t)63;
+        if (bytes < xe_three_stage_scratch_bytes(XE_THREE_STAGE_SHORT_ROWS, XE_THREE_STAGE_MIN_KEYS))
+            reason = "scratch-limit";
+        else
+            stage->scratch_bytes = bytes;
+    }
+    if (!reason) {
+        stage->module = xe_gpu_load_module(e, "zeModuleCreate three-stage attention",
+                                         _binary_xenolith_attention_spv_start,
+                                         _binary_xenolith_attention_spv_end,
+                                         xe_three_stage_build_flags);
+        const char *const names[] = {"qk", "softmax", "pv"};
+        for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+            stage->kernels[i] = xe_gpu_load_xmx_kernel(stage->module, names[i],
+                                                      i == 1 ? 256 : 64);
+        stage->score = xe_alloc(e, stage->scratch_bytes, XE_MEM_SHARED);
+        stage->probability = xe_alloc(e, stage->scratch_bytes, XE_MEM_SHARED);
+    }
+    fprintf(stderr, "XE_QUALITY_DISPATCH global_attention=%s reason=%s scratch_bytes=%zu\n",
+            reason ? "common" : "three-stage", reason ? reason : "supported",
+            2 * stage->scratch_bytes);
+}
+
+static void xe_three_stage_destroy(xe_engine *e) {
+    xe_three_stage *stage = &e->gpu.three_stage;
+    if (e->gpu.module) {
+        fprintf(stderr, "XE_QUALITY_DISPATCH global_attention three_stage=%llu "
+                        "common_no_module=%llu common_mode=%llu common_rows=%llu "
+                        "common_keys=%llu common_alignment=%llu common_scratch=%llu "
+                        "common_cow=%llu\n",
+                (unsigned long long)stage->calls[XE_STAGE_ELIGIBLE],
+                (unsigned long long)stage->calls[XE_STAGE_NO_MODULE],
+                (unsigned long long)stage->calls[XE_STAGE_MODE],
+                (unsigned long long)stage->calls[XE_STAGE_ROWS],
+                (unsigned long long)stage->calls[XE_STAGE_KEYS],
+                (unsigned long long)stage->calls[XE_STAGE_ALIGNMENT],
+                (unsigned long long)stage->calls[XE_STAGE_SCRATCH],
+                (unsigned long long)stage->calls[XE_STAGE_COW]);
+    }
+    xe_gpu_destroy_module(stage->module, stage->kernels, 3);
+    xe_free(e, stage->probability, XE_MEM_SHARED);
+    xe_free(e, stage->score, XE_MEM_SHARED);
+}
+
 static void xe_gpu_init(xe_engine *e) {
     xe_ze_check("zeInit", zeInit(ZE_INIT_FLAG_GPU_ONLY));
 
@@ -852,6 +973,7 @@ static void xe_gpu_init(xe_engine *e) {
                                       _binary_xenolith_gpu_spv_start,
                                       _binary_xenolith_gpu_spv_end, "");
     xe_gpu_init_f16(e, f16_unavailable);
+    xe_three_stage_init(e, &extensions, &compute, f16_unavailable);
 
     e->gpu.vision.module = e->gpu.module;
     e->gpu.vision.commands = e->gpu.commands;
@@ -995,6 +1117,7 @@ static void xe_gpu_destroy(xe_engine *e) {
         e->gpu.f16_dense, e->gpu.f16_grouped, e->gpu.f16_args
     };
     xe_gpu_destroy_module(e->gpu.f16_module, f16_kernels, 3);
+    xe_three_stage_destroy(e);
     for (size_t i = 0; i < sizeof e->gpu.vision.kernels / sizeof *e->gpu.vision.kernels; i++)
         if (e->gpu.vision.kernels[i])
             xe_ze_check("zeKernelDestroy vision", zeKernelDestroy(e->gpu.vision.kernels[i]));
@@ -1353,6 +1476,70 @@ static void __attribute__((unused)) xe_prefill_attention_online_append(
                                                          UINT64_MAX));
         }
     }
+}
+
+static xe_three_stage_dispatch xe_three_stage_check(
+        const xe_three_stage *stage, const float *q, const _Float16 *k,
+        const _Float16 *v, const float *output, int rows, int keys,
+        int capacity, int offset, xe_attention_mode mode) {
+    if (!stage->module) return XE_STAGE_NO_MODULE;
+    if (mode != XE_ATTENTION_CAUSAL) return XE_STAGE_MODE;
+    if (rows != XE_THREE_STAGE_SHORT_ROWS && rows != XE_THREE_STAGE_LONG_ROWS)
+        return XE_STAGE_ROWS;
+    if (keys < XE_THREE_STAGE_MIN_KEYS || keys > XE_THREE_STAGE_MAX_KEYS ||
+        keys % 16 || keys > capacity || offset < 0 || offset != keys - rows)
+        return XE_STAGE_KEYS;
+    if (!q || !k || !v || !output ||
+        ((uintptr_t)q | (uintptr_t)k | (uintptr_t)v | (uintptr_t)output) %
+            XE_THREE_STAGE_ALIGNMENT)
+        return XE_STAGE_ALIGNMENT;
+    if (xe_three_stage_scratch_bytes(rows, keys) > stage->scratch_bytes)
+        return XE_STAGE_SCRATCH;
+    return XE_STAGE_ELIGIBLE;
+}
+
+static int xe_three_stage_append(
+        xe_engine *e, const float *q, const _Float16 *k, const _Float16 *v,
+        float *output, int rows, int keys, int capacity, int offset,
+        xe_attention_mode mode) {
+    xe_three_stage *stage = &e->gpu.three_stage;
+    xe_three_stage_dispatch dispatch =
+        xe_three_stage_check(stage, q, k, v, output, rows, keys, capacity, offset, mode);
+    stage->calls[dispatch]++;
+    if (dispatch != XE_STAGE_ELIGIBLE) return 0;
+
+    /* Head-major D512, with eight query heads sharing each KV head. The
+     * physical stride locates the head, while keys bounds its readable prefix. */
+    _Static_assert(XE_GLOBAL_HEAD_DIM == 512 && XE_Q_HEADS == 16 &&
+                   XE_GLOBAL_KV_HEADS == 2, "three-stage attention layout");
+    uint32_t row_groups = (uint32_t)(rows + 63) / 64;
+    const ze_group_count_t grids[] = {
+        {(uint32_t)(keys + 127) / 128, row_groups, XE_Q_HEADS},
+        {(uint32_t)(rows * XE_Q_HEADS), 1, 1},
+        {4, row_groups, XE_Q_HEADS}
+    };
+    const void *buffers[][3] = {
+        {q, k, stage->score},
+        {stage->score, stage->probability, NULL},
+        {stage->probability, v, output}
+    };
+    for (int i = 0; i < 3; i++) {
+        ze_kernel_handle_t kernel = stage->kernels[i];
+        uint32_t arg = 0;
+        xe_gpu_pointer_arg(kernel, arg++, buffers[i][0]);
+        xe_gpu_pointer_arg(kernel, arg++, buffers[i][1]);
+        if (i != 1) xe_gpu_pointer_arg(kernel, arg++, buffers[i][2]);
+        xe_gpu_int_arg(kernel, arg++, rows);
+        xe_gpu_int_arg(kernel, arg++, keys);
+        xe_gpu_int_arg(kernel, arg, i == 1 ? offset : capacity);
+        xe_ze_check("zeCommandListAppendLaunchKernel three-stage attention",
+                    zeCommandListAppendLaunchKernel(e->gpu.commands, kernel,
+                                                    &grids[i], NULL, 0, NULL));
+        if (i < 2)
+            xe_ze_check("zeCommandListAppendBarrier three-stage attention",
+                        zeCommandListAppendBarrier(e->gpu.commands, NULL, 0, NULL));
+    }
+    return 1;
 }
 
 static void xe_prefill_attention_cow_append(
@@ -2444,15 +2631,17 @@ static void xe_prefill_attention_project_append(
 
 static void xe_prefill_attention_output_append(
         xe_engine *e, int layer_index, xe_prefill_workspace *w, int rows,
-        const _Float16 *k, const _Float16 *v, int keys, int query_offset,
+        const _Float16 *k, const _Float16 *v, int kv_stride, int query_offset,
         int window, xe_attention_mode mode) {
     int global = XE_IS_GLOBAL(layer_index);
     int dimension = global ? XE_GLOBAL_HEAD_DIM : XE_SWA_HEAD_DIM;
     int kv_heads = global ? XE_GLOBAL_KV_HEADS : XE_SWA_KV_HEADS;
-    xe_prefill_attention_online_append(e, w->q_heads, k, v,
-                                        w->attention_heads, rows, keys,
-                                        dimension, kv_heads, query_offset,
-                                        window, mode);
+    if (!global || !xe_three_stage_append(e, w->q_heads, k, v, w->attention_heads,
+                                          rows, query_offset + rows, kv_stride,
+                                          query_offset, mode))
+        xe_prefill_attention_online_append(e, w->q_heads, k, v,
+                                           w->attention_heads, rows, kv_stride,
+                                           dimension, kv_heads, query_offset, window, mode);
     xe_prefill_attention_project_append(e, layer_index, w, rows);
 }
 
@@ -2476,6 +2665,7 @@ static void xe_prefill_attention_batch_append(
     _Float16 *cache_v = xe_kv_layer_ptr(s, layer_index, 1);
     xe_prefill_attention_qkv_append(e, layer_index, w, rows);
     if (global && s->cow) {
+        e->gpu.three_stage.calls[XE_STAGE_COW]++;
         int slot = layer_index / 6;
         int local_start = batch_start - s->cow_split;
         const _Float16 *prefix_k = s->global_k +
@@ -4550,6 +4740,11 @@ int xe_engine_vision_numeric_fingerprint(xe_engine *e,uint8_t out[32]) {
     if (e->gpu.f16_module)
         format_sha256_update(&hash, _binary_xenolith_f16_spv_start,
                              (size_t)(_binary_xenolith_f16_spv_end - _binary_xenolith_f16_spv_start));
+    if (e->gpu.three_stage.module) {
+        format_sha256_update(&hash, _binary_xenolith_attention_spv_start,
+                             (size_t)(_binary_xenolith_attention_spv_end - _binary_xenolith_attention_spv_start));
+        format_sha256_update(&hash, xe_three_stage_build_flags, sizeof xe_three_stage_build_flags);
+    }
     format_sha256_update(&hash,__VERSION__,strlen(__VERSION__));
     format_sha256_update(&hash,_binary_xenolith_gpu_spv_start,
                          (size_t)(_binary_xenolith_gpu_spv_end-_binary_xenolith_gpu_spv_start));
@@ -6727,6 +6922,13 @@ static void xe_snapshot_fingerprints_init(xe_engine *e) {
         xe_snapshot_hash_string(&hash, XE_NUMERIC_SOURCE_HASH);
         format_sha256_update(&hash, _binary_xenolith_f16_spv_start,
                              (size_t)(_binary_xenolith_f16_spv_end - _binary_xenolith_f16_spv_start));
+    }
+    if (e->gpu.three_stage.module) {
+        xe_snapshot_hash_string(&hash, "xenolith-three-stage-attention-v1");
+        xe_snapshot_hash_string(&hash, xe_three_stage_build_flags);
+        xe_snapshot_hash_u64(&hash, e->gpu.three_stage.scratch_bytes);
+        format_sha256_update(&hash, _binary_xenolith_attention_spv_start,
+                             (size_t)(_binary_xenolith_attention_spv_end - _binary_xenolith_attention_spv_start));
     }
     format_sha256_final(&hash,
                         e->snapshot_fingerprint[XE_SNAPSHOT_FP_NUMERIC]);

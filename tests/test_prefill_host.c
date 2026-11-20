@@ -22,6 +22,10 @@ static test_kernel generic_kernel, input_kernel, finish_kernel;
 static test_kernel f16_dense, f16_grouped, f16_args;
 static unsigned route_passes, route_barriers, route_arg_launches;
 static unsigned f16_dense_launches, f16_grouped_launches;
+static test_kernel stage_kernels[3];
+static unsigned stage_operations;
+static ze_group_count_t stage_grids[3];
+static int testing_stages;
 static ze_kernel_handle_t last_kernel;
 static unsigned creates, group_sizes, launches;
 static xe_prefill_workspace *active_workspace;
@@ -119,8 +123,15 @@ ze_result_t ZE_APICALL test_zeCommandListAppendLaunchKernel(
         const ze_group_count_t *groups, ze_event_handle_t event,
         uint32_t wait_count, ze_event_handle_t *waits) {
     assert(commands && kernel && groups->groupCountX > 0);
-    assert(groups->groupCountY > 0 && groups->groupCountZ == 1);
     assert(!event && !wait_count && !waits);
+    for (unsigned i = 0; i < 3; i++)
+        if (kernel == (ze_kernel_handle_t)&stage_kernels[i]) {
+            assert(testing_stages && stage_operations == 2 * i);
+            stage_grids[i] = *groups;
+            stage_operations++;
+            return ZE_RESULT_SUCCESS;
+        }
+    assert(groups->groupCountY > 0 && groups->groupCountZ == 1);
     last_kernel = kernel;
     launches++;
     batch_launch((test_kernel *)kernel, groups);
@@ -154,7 +165,12 @@ ze_result_t ZE_APICALL test_zeCommandListAppendBarrier(
         ze_command_list_handle_t commands, ze_event_handle_t event,
         uint32_t wait_count, ze_event_handle_t *waits) {
     assert(commands && !event && !wait_count && !waits);
-    route_barriers++;
+    if (testing_stages) {
+        assert(stage_operations == 1 || stage_operations == 3);
+        stage_operations++;
+    } else {
+        route_barriers++;
+    }
     return ZE_RESULT_SUCCESS;
 }
 
@@ -402,6 +418,123 @@ static void batch_cases(xe_engine *e, int f16) {
     free(memory);
 }
 
+static void three_stage_cases(xe_engine *e) {
+    _Alignas(64) unsigned char buffers[6][64] = {{0}};
+    const float *q = (const float *)buffers[0];
+    const _Float16 *k = (const _Float16 *)buffers[1];
+    const _Float16 *v = (const _Float16 *)buffers[2];
+    float *out = (float *)buffers[3];
+    xe_three_stage *stage = &e->gpu.three_stage;
+    uint64_t no_module = stage->calls[XE_STAGE_NO_MODULE];
+    assert(!xe_three_stage_append(e, q, k, v, out, 512, 4096, 8192, 3584,
+                                  XE_ATTENTION_CAUSAL));
+    assert(stage->calls[XE_STAGE_NO_MODULE] == no_module + 1);
+
+    stage->module = (ze_module_handle_t)(uintptr_t)1;
+    stage->score = (float *)buffers[4];
+    stage->probability = (float *)buffers[5];
+    stage->scratch_bytes = xe_three_stage_scratch_bytes(512, 8192);
+    assert(stage->scratch_bytes == 256u * 1024 * 1024);
+    for (unsigned i = 0; i < 3; i++)
+        stage->kernels[i] = (ze_kernel_handle_t)&stage_kernels[i];
+
+    const struct {
+        int rows, keys, capacity, offset;
+        xe_three_stage_dispatch expected;
+    } cases[] = {
+        {512, 4080, 16384, 3568, XE_STAGE_KEYS},
+        {16, 4095, 16384, 4079, XE_STAGE_KEYS},
+        {16, 4096, 4096, 4080, XE_STAGE_ELIGIBLE},
+        {512, 4096, 4096, 3584, XE_STAGE_ELIGIBLE},
+        {512, 4112, 16384, 3600, XE_STAGE_ELIGIBLE},
+        {16, 8176, 8191, 8160, XE_STAGE_ELIGIBLE},
+        {16, 8192, 8193, 8176, XE_STAGE_ELIGIBLE},
+        {512, 8192, 16384, 7680, XE_STAGE_ELIGIBLE},
+        {512, 8192, 8191, 7680, XE_STAGE_KEYS},
+        {16, 8193, 16384, 8177, XE_STAGE_KEYS},
+        {512, 8208, 16384, 7696, XE_STAGE_KEYS},
+        {16, 4096, 8192, 4081, XE_STAGE_KEYS},
+        {15, 4096, 8192, 4081, XE_STAGE_ROWS},
+        {32, 4096, 8192, 4064, XE_STAGE_ROWS},
+        {513, 8192, 16384, 7679, XE_STAGE_ROWS},
+    };
+    testing_stages = 1;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        int rows = cases[i].rows, keys = cases[i].keys;
+        int capacity = cases[i].capacity, offset = cases[i].offset;
+        xe_three_stage_dispatch dispatch = cases[i].expected;
+        uint64_t before = stage->calls[dispatch];
+        stage_operations = 0;
+        assert(xe_three_stage_append(e, q, k, v, out, rows, keys, capacity, offset,
+                                     XE_ATTENTION_CAUSAL) == (dispatch == XE_STAGE_ELIGIBLE));
+        assert(stage->calls[dispatch] == before + 1);
+        if (dispatch != XE_STAGE_ELIGIBLE) {
+            assert(!stage_operations);
+            continue;
+        }
+        assert(stage_operations == 5);
+        const uint64_t args[][6] = {
+            {(uintptr_t)q, (uintptr_t)k, (uintptr_t)stage->score, rows, keys, capacity},
+            {(uintptr_t)stage->score, (uintptr_t)stage->probability, rows, keys, offset, 0},
+            {(uintptr_t)stage->probability, (uintptr_t)v, (uintptr_t)out, rows, keys, capacity}
+        };
+        for (unsigned j = 0; j < 3; j++)
+            assert(!memcmp(stage_kernels[j].arguments, args[j], sizeof args[j]));
+        unsigned tiles = (rows + 63) / 64;
+        assert(stage_grids[0].groupCountX == ((unsigned)keys + 127) / 128);
+        assert(stage_grids[0].groupCountY == tiles && stage_grids[0].groupCountZ == 16);
+        assert(stage_grids[1].groupCountX == (unsigned)rows * 16);
+        assert(stage_grids[1].groupCountY == 1 && stage_grids[1].groupCountZ == 1);
+        assert(stage_grids[2].groupCountX == 4);
+        assert(stage_grids[2].groupCountY == tiles && stage_grids[2].groupCountZ == 16);
+    }
+    stage_operations = 0;
+    assert(!xe_three_stage_append(e, q + 1, k, v, out, 512, 8192, 8192, 7680,
+                                  XE_ATTENTION_CAUSAL));
+    assert(!xe_three_stage_append(e, q, k, v, out, 512, 8192, 8192, 7680,
+                                  XE_ATTENTION_VISUAL));
+    stage->scratch_bytes--;
+    assert(!xe_three_stage_append(e, q, k, v, out, 512, 8192, 8192, 7680,
+                                  XE_ATTENTION_CAUSAL));
+    assert(!stage_operations && stage->calls[XE_STAGE_MODE] == 1 &&
+           stage->calls[XE_STAGE_ALIGNMENT] == 1 && stage->calls[XE_STAGE_SCRATCH] == 1);
+    stage->scratch_bytes++;
+    size_t bytes = xe_prefill_workspace_layout_rows(&(xe_prefill_workspace){0}, NULL, 16, 0);
+    unsigned char *memory = aligned_alloc(64, bytes);
+    assert(memory);
+    xe_prefill_workspace w;
+    xe_prefill_workspace_layout_rows(&w, memory, 16, 0);
+    e->context = 8193;
+    size_t cache_elements = (size_t)e->context * XE_GLOBAL_KV_HEADS * XE_GLOBAL_HEAD_DIM;
+    _Float16 *cache = aligned_alloc(64, cache_elements * sizeof(*cache));
+    assert(cache);
+    xe_session session = {.engine = e, .global_k = cache, .global_v = cache};
+    batch_rows = 16;
+    active_workspace = &w;
+    copy_count = 0;
+    xe_prefill_attention_batch_append(&session, 5, &w, 16, 8176, XE_ATTENTION_CAUSAL);
+    assert(copy_count == 4 && stage_operations == 5);
+    assert(stage_kernels[0].arguments[1] == (uintptr_t)cache);
+    assert(stage_kernels[0].arguments[4] == 8192 && stage_kernels[0].arguments[5] == 8193);
+
+    test_kernel cow_kernel = {0};
+    e->gpu.prefill_attn_online_b8_global_cow = (ze_kernel_handle_t)&cow_kernel;
+    session.cow = 1;
+    session.cow_split = 8176;
+    session.cow_capacity = 16;
+    session.cow_global_k[0] = w.k_stage;
+    session.cow_global_v[0] = w.v_stage;
+    copy_count = stage_operations = 0;
+    xe_prefill_attention_batch_append(&session, 5, &w, 16, 8176, XE_ATTENTION_CAUSAL);
+    assert(copy_count == 4 && !stage_operations && stage->calls[XE_STAGE_COW] == 1);
+    assert(cow_kernel.arguments[1] == (uintptr_t)cache);
+    assert(cow_kernel.arguments[3] == (uintptr_t)w.k_stage);
+    active_workspace = NULL;
+    testing_stages = 0;
+    free(cache);
+    free(memory);
+}
+
 int main(void) {
     xe_engine e = {0};
     e.gpu.module = (ze_module_handle_t)(uintptr_t)1;
@@ -429,5 +562,7 @@ int main(void) {
     batch_cases(&e, 0);
     batch_cases(&e, 1);
     puts("Prefill workspace layout and partial batches: PASS");
+    three_stage_cases(&e);
+    puts("Three-stage prefill guards, capacity stride and launch sequence: PASS");
     return 0;
 }

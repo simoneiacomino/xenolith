@@ -15,6 +15,15 @@ make
 ./xenolith chat
 ```
 
+The build embeds three SPIR-V modules in the executable. The offline compiler
+uses Xe-LP for the common kernels, DG2 for F16 projections and PVC for
+three-stage attention. Level Zero compiles for the selected GPU at startup.
+Xenolith selects the XMX paths automatically based on device capabilities and
+prefill shape. The three-stage path reserves up to 512 MiB of shared scratch
+across both surfaces when enabled. `make quality-build-info` lists the embedded
+modules. Lines beginning with `XE_QUALITY_DISPATCH` report the selected paths
+and the reasons for using common kernels.
+
 Configuration is shared with packaged installations. Initialization does not
 download a model or overwrite an existing configuration. Add
 `--mmproj /absolute/path/mmproj-F16.gguf` to `config init` to enable vision.

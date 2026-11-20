@@ -4,7 +4,7 @@ $(error CTX is now a runtime option; use --ctx N when starting xenolith)
 endif
 BUILD_COMMIT=$(shell git rev-parse --short=9 HEAD 2>/dev/null || printf unknown)
 BASE_CFLAGS=-O3 -march=native -std=c11 -Wall -Wextra -pthread
-NUMERIC_SOURCES=xenolith.c xenolith.cl xenolith_f16.cl cpu_policy.c cpu_policy.h cpu_topology.c cpu_topology.h vision.c vision.h vision_encoder.c vision_encoder.h vision_internal.h vision.cl vendor/stb/stb_image.h
+NUMERIC_SOURCES=xenolith.c xenolith.cl xenolith_f16.cl xenolith_attention.cl cpu_policy.c cpu_policy.h cpu_topology.c cpu_topology.h vision.c vision.h vision_encoder.c vision_encoder.h vision_internal.h vision.cl vendor/stb/stb_image.h
 NUMERIC_SOURCE_HASH=$(shell sha256sum $(NUMERIC_SOURCES) | sha256sum | cut -d' ' -f1)
 NUMERIC_CFLAGS_HASH=$(shell printf '%s' '$(BASE_CFLAGS)' | sha256sum | cut -d' ' -f1)
 CFLAGS=$(BASE_CFLAGS) -DXE_BUILD_COMMIT='"$(BUILD_COMMIT)"' \
@@ -18,7 +18,7 @@ bindir ?= $(PREFIX)/bin
 INSTALL ?= install
 
 OCLOC_DEVICE?=xe-lp
-GPU_SPV=xenolith_gpu.spv xenolith_f16.spv
+GPU_SPV=xenolith_gpu.spv xenolith_f16.spv xenolith_attention.spv
 GPU_OBJ=xenolith_gpu_spv.o
 VISION_OBJS=vision.o vision_encoder.o
 CPU_OBJS=cpu_policy.o cpu_topology.o
@@ -83,6 +83,11 @@ xenolith_gpu.spv: xenolith.cl vision.cl Makefile
 # The runtime compiles this IL for the selected device.
 xenolith_f16.spv: xenolith_f16.cl Makefile
 	ocloc compile -file $< -device dg2 -spv_only -output $(@:.spv=) \
+		-output_no_suffix -out_dir . -options '-cl-std=CL3.0' -q
+
+# PVC is an offline baseline with 2D block I/O and FP16 matrix support.
+xenolith_attention.spv: xenolith_attention.cl Makefile
+	ocloc compile -file $< -device pvc -spv_only -output $(@:.spv=) \
 		-output_no_suffix -out_dir . -options '-cl-std=CL3.0' -q
 
 $(GPU_OBJ): $(GPU_SPV) Makefile
