@@ -19,7 +19,10 @@ The build embeds three SPIR-V modules in the executable. The offline compiler
 uses Xe-LP for the common kernels, DG2 for F16 projections and PVC for
 three-stage attention. Level Zero compiles for the selected GPU at startup.
 Xenolith selects the XMX paths automatically based on device capabilities and
-prefill shape. The three-stage path reserves up to 512 MiB of shared scratch
+prefill shape. On the F16 path the routed experts fuse the gate and up
+projections with GELU and multiplication. The shared expert uses the same
+kernel for full 512-row FFN chunks. Shorter shared chunks use separate
+projections. The three-stage path reserves up to 512 MiB of shared scratch
 across both surfaces when enabled. `make quality-build-info` lists the embedded
 modules. Lines beginning with `XE_QUALITY_DISPATCH` report the selected paths
 and the reasons for using common kernels.

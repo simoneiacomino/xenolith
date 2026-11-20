@@ -622,6 +622,61 @@ static int layer_run(xe_engine *e, int layer_index, int rows) {
     return ok;
 }
 
+/* The flat order of routed H is meaningful only for a single scatter. Replay
+ * the unfused projections on the packed input left by the production FFN. */
+static int layer_f16_gate_up(xe_engine *e, int rows) {
+    const xe_layer *layer = &e->layers[0];
+    xe_prefill_workspace w;
+    size_t bytes = xe_prefill_workspace_layout_rows(&w, NULL, rows, 1);
+    void *memory = xe_alloc(e, bytes, XE_MEM_SHARED);
+    xe_prefill_workspace_layout_rows(&w, memory, rows, 1);
+    int shared = rows == 512;
+    int routed = xe_prefill_f16_routes(&w.routes, rows, xe_prefill_route_tile_rows(rows));
+    uint64_t shared_before = e->gpu.shared_gate_up_calls;
+    uint64_t routed_before = e->gpu.routed_gate_up_calls;
+    xe_q8 dense_ref = w.dense_activation, expert_ref = w.expert_activation;
+    size_t dense_bytes = (size_t)rows * XE_DENSE_FFN * sizeof(*dense_ref.hf);
+    size_t expert_bytes = (size_t)rows * XE_EXPERTS_USED * XE_EXPERT_FFN * sizeof(*expert_ref.hf);
+    for (int r = 0; r < rows; ++r)
+        xe_embed_decode(e, 2 + r, w.attention_output + (size_t)r * XE_EMBD);
+    memset(w.dense_activation.hf, 0xff, dense_bytes);
+    memset(w.expert_activation.hf, 0xff, expert_bytes);
+    xe_prefill_ffn_append(e, 0, &w, rows);
+
+    if (shared) {
+        dense_ref.hf = xe_alloc(e, dense_bytes, XE_MEM_SHARED);
+        memset(dense_ref.hf, 0, dense_bytes);
+        xe_prefill_projection_append(e, &layer->ffn_gate, &w.dense_input,
+                                     w.dense_gate, rows, XE_DENSE_FFN, 1);
+        xe_prefill_projection_append(e, &layer->ffn_up, &w.dense_input,
+                                     w.dense_up, rows, XE_DENSE_FFN, 1);
+        xe_prefill_geglu_q8_append(e, w.dense_gate, w.dense_up, &dense_ref, rows, XE_DENSE_FFN);
+    }
+    if (routed) {
+        expert_ref.hf = xe_alloc(e, expert_bytes, XE_MEM_SHARED);
+        memset(expert_ref.hf, 0, expert_bytes);
+        xe_prefill_grouped_projection_append(e, &layer->gate_up_exps, &w.packed_moe,
+                                             w.expert_gate_up, &w.routes, 2 * XE_EXPERT_FFN, rows);
+        xe_prefill_expert_geglu_append(e, w.expert_gate_up, &expert_ref, rows * XE_EXPERTS_USED);
+    }
+    xe_ze_check("zeCommandListHostSynchronize F16 gate/up",
+                zeCommandListHostSynchronize(e->gpu.commands, UINT64_MAX));
+    int dense_ok = e->gpu.shared_gate_up_calls - shared_before == (uint64_t)shared;
+    int expert_ok = e->gpu.routed_gate_up_calls - routed_before == (uint64_t)routed;
+    if (shared) {
+        dense_ok &= memcmp(dense_ref.hf, w.dense_activation.hf, dense_bytes) == 0;
+        xe_free(e, dense_ref.hf, XE_MEM_SHARED);
+    }
+    if (routed) {
+        expert_ok &= memcmp(expert_ref.hf, w.expert_activation.hf, expert_bytes) == 0;
+        xe_free(e, expert_ref.hf, XE_MEM_SHARED);
+    }
+    printf("prefill-layer: F16 gate/up M%d shared %s routed %s\n", rows,
+           dense_ok ? "PASS" : "FAIL", expert_ok ? "PASS" : "FAIL");
+    xe_free(e, memory, XE_MEM_SHARED);
+    return dense_ok && expert_ok;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--mapping-self-test"))
         return layer_mapping_self_test() ? 0 : 1;
@@ -647,6 +702,10 @@ int main(int argc, char **argv) {
            properties.localMemSize, properties.privateMemSize,
            properties.spillMemSize);
     int ok = layer_run(e, 0, rows) & layer_run(e, 5, rows);
+    if (e->gpu.f16_module) {
+        ok &= layer_f16_gate_up(e, 39);
+        ok &= layer_f16_gate_up(e, 512);
+    }
     xe_engine_close(e);
     return ok ? 0 : 1;
 }

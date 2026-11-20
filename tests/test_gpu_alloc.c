@@ -147,16 +147,18 @@ ze_result_t ZE_APICALL test_zeKernelCreate(
         ze_module_handle_t module, const ze_kernel_desc_t *desc, ze_kernel_handle_t *out) {
     const char *names[] = {
         "xe_f16_q4_dense", "xe_f16_q4_descriptors", "xe_f16_descriptor_args",
-        "qk", "softmax", "pv"
+        "xe_f16_gate_up", "xe_f16_gate_up_tiles", "qk", "softmax", "pv"
     };
-    assert(module && kernel_loads < 6 && !strcmp(desc->pKernelName, names[kernel_loads]));
+    assert(module && kernel_loads < sizeof names / sizeof *names && !strcmp(desc->pKernelName, names[kernel_loads]));
     *out = (ze_kernel_handle_t)(uintptr_t)++kernel_loads;
     return ZE_RESULT_SUCCESS;
 }
 
 ze_result_t ZE_APICALL test_zeKernelSetGroupSize(
         ze_kernel_handle_t kernel, uint32_t x, uint32_t y, uint32_t z) {
-    assert(kernel && x == ((uintptr_t)kernel == 5 ? 256u : 64u) && y == 1 && z == 1);
+    uint32_t widths[] = {64, 64, 64, 64, 1, 64, 256, 64};
+    assert((uintptr_t)kernel >= 1 && (uintptr_t)kernel <= sizeof widths / sizeof *widths);
+    assert(x == widths[(uintptr_t)kernel - 1] && y == 1 && z == 1);
     return ZE_RESULT_SUCCESS;
 }
 
@@ -174,7 +176,7 @@ ze_result_t ZE_APICALL test_zeModuleDestroy(ze_module_handle_t module) {
 }
 
 ze_result_t ZE_APICALL test_zeKernelDestroy(ze_kernel_handle_t kernel) {
-    assert((uintptr_t)kernel == 4 + kernels_destroyed);
+    assert((uintptr_t)kernel == 6 + kernels_destroyed);
     kernels_destroyed++;
     return ZE_RESULT_SUCCESS;
 }
@@ -330,7 +332,8 @@ static void prefill_capabilities(ze_driver_handle_t driver) {
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 1);
     xe_gpu_init_f16(&e, reason);
     assert(e.gpu.f16_module && e.gpu.f16_dense && e.gpu.f16_grouped && e.gpu.f16_args);
-    assert(module_loads == 1 && kernel_loads == 3);
+    assert(e.gpu.f16_gate_up && e.gpu.f16_gate_up_tiles);
+    assert(module_loads == 1 && kernel_loads == 5);
 
     e.context = 8192;
     xe_three_stage_init(&e, &available, &compute, NULL);
@@ -356,7 +359,7 @@ static void prefill_capabilities(ze_driver_handle_t driver) {
     unsigned before = calls, before_free = frees;
     e.gpu.max_mem_alloc_size = limit = 256u * 1024 * 1024;
     xe_three_stage_init(&e, &available, &compute, NULL);
-    assert(e.gpu.three_stage.module && module_loads == 2 && kernel_loads == 6);
+    assert(e.gpu.three_stage.module && module_loads == 2 && kernel_loads == 8);
     assert(calls == before + 2 && allocated_size == limit);
     assert(e.gpu.three_stage.scratch_bytes == limit);
     xe_three_stage_destroy(&e);

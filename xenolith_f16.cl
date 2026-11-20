@@ -103,3 +103,97 @@ __kernel void xe_f16_descriptor_args(__global const int *tiles,
         }
     }
 }
+
+/* Each descriptor covers up to 32 packed rows belonging to one expert.
+ * The empty list still supplies one legal, inactive indirect workgroup. */
+__attribute__((reqd_work_group_size(1,1,1)))
+__kernel void xe_f16_gate_up_tiles(__global const int *counts, __global const int *offsets,
+                                   __global int2 *tiles, __global uint *groups) {
+    int n = 0;
+    for (int expert = 0; expert < 128; ++expert)
+        for (int m = 0; m < counts[expert]; m += 32)
+            tiles[n++] = (int2)(expert, offsets[expert] + m);
+    if (!n) tiles[0] = (int2)(-1, 0);
+    groups[0] = max(1, n);
+    groups[1] = 704 / 64;
+    groups[2] = 1;
+}
+
+inline int8 xe_gate_up_weights(__global const uchar *q, __global const half *d,
+                               int col, int block, int side) {
+    size_t group = (size_t)(col >> 3) * 88 + block;
+    uint4 packed;
+    for (int i = 0; i < 4; ++i)
+        packed[i] = *(__global const uint *)(q + group * 128 + i * 32 + (col & 7) * 4);
+    uchar16 bytes = as_uchar16(packed);
+    int16 values = convert_int16(side ? bytes >> 4 : bytes & (uchar16)15) - 8;
+    float scale = d[group * 8 + (col & 7)];
+    return as_int8(convert_half16_rte(convert_float16(values) * scale));
+}
+
+inline half xe_gate_up_activation(float gate, float up) {
+    float gelu;
+    if (gate <= -10.f) gelu = 0.f;
+    else if (gate >= 10.f) gelu = gate;
+    else {
+        float x = convert_half(gate);
+        float t = 0.7978845608028654f * (x + 0.044715f*x*x*x);
+        gelu = convert_half(0.5f*x*(1.f+tanh(t)));
+    }
+    return convert_half_rte(gelu * up);
+}
+
+/* Four SG16 tiles of M16xN32 cover M32xN64. Both projections reuse the
+ * same input fragment, accumulate separately in FP32 and store one FP16 H. */
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64,1,1)))
+__kernel void xe_f16_gate_up(__global const uchar *gate_q, __global const half *gate_d,
+                             __global const uchar *up_q, __global const half *up_d,
+                             __global const half *input, __global half *output,
+                             __global const int2 *tiles, __global const int *offsets,
+                             int columns, int expert_stride) {
+    int row_base = get_group_id(0) * 32, limit = 512;
+    if (expert_stride) {
+        int2 tile = tiles[get_group_id(0)];
+        if (tile.x < 0) return;
+        size_t groups = (size_t)tile.x * expert_stride / 8 * 88;
+        gate_q += groups * 128;
+        up_q += groups * 128;
+        gate_d += groups * 8;
+        up_d += groups * 8;
+        row_base = tile.y;
+        limit = offsets[tile.x + 1];
+    }
+    int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+    int row = row_base + (sg / 2) * 16;
+    int column = get_group_id(1) * 64 + (sg % 2) * 32 + lane;
+    float8 gate[2][2], up[2][2];
+    for (int r = 0; r < 2; ++r)
+        for (int j = 0; j < 2; ++j) {
+            gate[r][j] = (float8)0;
+            up[r][j] = (float8)0;
+        }
+    for (int b = 0; b < 88; ++b) {
+        for (int side = 0; side < 2; ++side) {
+            short8 x[2];
+            for (int r = 0; r < 2; ++r)
+                for (int i = 0; i < 8; ++i) {
+                    int m = row + r*8 + i;
+                    x[r][i] = m < limit ? as_short(input[(size_t)m*2816 + b*32 + side*16 + lane]) : 0;
+                }
+            for (int j = 0; j < 2; ++j) {
+                int8 wg = xe_gate_up_weights(gate_q, gate_d, column + j*16, b, side);
+                int8 wu = xe_gate_up_weights(up_q, up_d, column + j*16, b, side);
+                for (int r = 0; r < 2; ++r) {
+                    gate[r][j] = intel_sub_group_f16_f16_matrix_mad_k16(x[r], wg, gate[r][j]);
+                    up[r][j] = intel_sub_group_f16_f16_matrix_mad_k16(x[r], wu, up[r][j]);
+                }
+            }
+        }
+    }
+    for (int r = 0; r < 16 && row + r < limit; ++r)
+        for (int j = 0; j < 2; ++j) {
+            size_t dest = (size_t)(row+r)*columns + column + j*16;
+            output[dest] = xe_gate_up_activation(gate[r/8][j][r%8], up[r/8][j][r%8]);
+        }
+}
