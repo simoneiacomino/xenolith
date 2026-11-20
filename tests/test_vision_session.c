@@ -55,7 +55,7 @@ int main(int argc,char **argv) {
     CHECK(xe_session_prefill_reserve(s,XE_VISUAL_MAX));
     CHECK(s->prefill_workspace&&s->prefill_capacity==XE_VISUAL_MAX);
     xe_prefill_workspace grown;
-    CHECK(s->prefill_workspace_size==xe_prefill_workspace_layout_rows(&grown,NULL,XE_VISUAL_MAX));
+    CHECK(s->prefill_workspace_size==xe_prefill_workspace_layout_rows(&grown,NULL,XE_VISUAL_MAX, e->gpu.f16_module != NULL));
     CHECK(s->n_tokens==count+2);CHECK(!memcmp(shadow_logits,s->logits,XE_VOCAB*4));
     /* Rewind/replay at an image boundary; memory belongs to the session. */
     xe_session_rewind(s,count);CHECK(s->n_tokens==count);

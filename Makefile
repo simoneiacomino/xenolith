@@ -4,7 +4,7 @@ $(error CTX is now a runtime option; use --ctx N when starting xenolith)
 endif
 BUILD_COMMIT=$(shell git rev-parse --short=9 HEAD 2>/dev/null || printf unknown)
 BASE_CFLAGS=-O3 -march=native -std=c11 -Wall -Wextra -pthread
-NUMERIC_SOURCES=xenolith.c xenolith.cl cpu_policy.c cpu_policy.h cpu_topology.c cpu_topology.h vision.c vision.h vision_encoder.c vision_encoder.h vision_internal.h vision.cl vendor/stb/stb_image.h
+NUMERIC_SOURCES=xenolith.c xenolith.cl xenolith_f16.cl cpu_policy.c cpu_policy.h cpu_topology.c cpu_topology.h vision.c vision.h vision_encoder.c vision_encoder.h vision_internal.h vision.cl vendor/stb/stb_image.h
 NUMERIC_SOURCE_HASH=$(shell sha256sum $(NUMERIC_SOURCES) | sha256sum | cut -d' ' -f1)
 NUMERIC_CFLAGS_HASH=$(shell printf '%s' '$(BASE_CFLAGS)' | sha256sum | cut -d' ' -f1)
 CFLAGS=$(BASE_CFLAGS) -DXE_BUILD_COMMIT='"$(BUILD_COMMIT)"' \
@@ -18,7 +18,7 @@ bindir ?= $(PREFIX)/bin
 INSTALL ?= install
 
 OCLOC_DEVICE?=xe-lp
-GPU_SPV=xenolith_gpu.spv
+GPU_SPV=xenolith_gpu.spv xenolith_f16.spv
 GPU_OBJ=xenolith_gpu_spv.o
 VISION_OBJS=vision.o vision_encoder.o
 CPU_OBJS=cpu_policy.o cpu_topology.o
@@ -74,13 +74,19 @@ clean:
 		bench/bench_prefill_gemm bench/bench_prefill_gemm_down \
 		bench/bench_prefill_gemm.spv $(GPU_SPV) $(VISION_REFERENCE_TOOLS) tests/test_vision_input tests/test_vision_gpu tests/test_vision_session tests/test_text_batch_model tools/vision_prepare tests/test_sha256 tests/test_weights_identity
 
-$(GPU_SPV): xenolith.cl vision.cl
+xenolith_gpu.spv: xenolith.cl vision.cl Makefile
 	# Xe-LP is the SPIR-V feature baseline; native code is compiled at startup.
 	ocloc compile -file $< -device $(OCLOC_DEVICE) -spv_only -output xenolith_gpu \
 		-output_no_suffix -out_dir . -options '-cl-std=CL3.0' -q
 
+# DG2 supplies the FP16 matrix builtins for offline SPIR-V emission.
+# The runtime compiles this IL for the selected device.
+xenolith_f16.spv: xenolith_f16.cl Makefile
+	ocloc compile -file $< -device dg2 -spv_only -output $(@:.spv=) \
+		-output_no_suffix -out_dir . -options '-cl-std=CL3.0' -q
+
 $(GPU_OBJ): $(GPU_SPV) Makefile
-	ld -r -b binary -z noexecstack -o $@ $<
+	ld -r -b binary -z noexecstack -o $@ $(GPU_SPV)
 	objcopy --rename-section .data=.rodata,alloc,load,readonly,data,contents $@
 
 LLAMA_LDLIBS=-lllama -lggml -lggml-base
@@ -122,9 +128,9 @@ MMPROJ_INVALID?=
 tests/test_tokenizer_model: tests/test_tokenizer_model.c xenolith.o format.o $(VISION_OBJS) profile.o json.o xenolith.h profile.h $(GPU_OBJ) $(CPU_OBJS)
 	$(CC) $(TEST_CFLAGS) -I. -o $@ tests/test_tokenizer_model.c xenolith.o format.o $(VISION_OBJS) profile.o json.o $(GPU_OBJ) $(CPU_OBJS) $(LDLIBS)
 
-tests/test_gpu_alloc: tests/test_gpu_alloc.c xenolith.c xenolith.h xenolith_internal.h format.h
+tests/test_gpu_alloc: tests/test_gpu_alloc.c xenolith.c xenolith.h xenolith_internal.h format.h $(GPU_OBJ)
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -I. -o $@ $< \
-		-Wl,--gc-sections -lm
+		-Wl,--gc-sections $(GPU_OBJ) $(LDLIBS)
 
 tests/test_prefill_host: tests/test_prefill_host.c xenolith.c xenolith.h xenolith_internal.h format.h vision.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -I. -o $@ $< vision.c \
@@ -553,7 +559,7 @@ quality-llama-tokenizer:
 		-Wl,--no-as-needed $(if $(wildcard $(LLAMA_TOKENIZER_BUILD)/bin/libggml-cpu.so),-lggml-cpu) -Wl,--as-needed
 
 quality-build-info:
-	@printf '%s\n' 'CC=$(CC)' 'CFLAGS=$(CFLAGS)' 'LDLIBS=$(LDLIBS)' 'NUMERIC_SOURCE_HASH=$(NUMERIC_SOURCE_HASH)' 'NUMERIC_CFLAGS_HASH=$(NUMERIC_CFLAGS_HASH)'
+	@printf '%s\n' 'CC=$(CC)' 'CFLAGS=$(CFLAGS)' 'LDLIBS=$(LDLIBS)' 'NUMERIC_SOURCE_HASH=$(NUMERIC_SOURCE_HASH)' 'NUMERIC_CFLAGS_HASH=$(NUMERIC_CFLAGS_HASH)' 'GPU_SPV=$(GPU_SPV)'
 
 check-quality-unit:
 	$(PYTHON) -m unittest discover -s tests/quality -p 'test_*.py' -v

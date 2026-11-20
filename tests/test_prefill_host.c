@@ -5,6 +5,8 @@
 #define zeCommandListAppendLaunchKernel test_zeCommandListAppendLaunchKernel
 #define zeCommandListHostSynchronize test_zeCommandListHostSynchronize
 #define zeCommandListAppendMemoryCopy test_zeCommandListAppendMemoryCopy
+#define zeCommandListAppendLaunchKernelIndirect test_zeCommandListAppendLaunchKernelIndirect
+#define zeCommandListAppendBarrier test_zeCommandListAppendBarrier
 #include "../xenolith.c"
 #ifdef NDEBUG
 #undef NDEBUG
@@ -12,11 +14,14 @@
 #include <assert.h>
 
 typedef struct {
-    uint64_t arguments[16];
+    uint64_t arguments[17];
 } test_kernel;
 
 static test_kernel causal_kernel, visual_kernel, global_kernel;
 static test_kernel generic_kernel, input_kernel, finish_kernel;
+static test_kernel f16_dense, f16_grouped, f16_args;
+static unsigned route_passes, route_barriers, route_arg_launches;
+static unsigned f16_dense_launches, f16_grouped_launches;
 static ze_kernel_handle_t last_kernel;
 static unsigned creates, group_sizes, launches;
 static xe_prefill_workspace *active_workspace;
@@ -48,7 +53,21 @@ static void batch_launch(test_kernel *kernel, const ze_group_count_t *groups) {
         assert(kernel->arguments[8] == (uintptr_t)w->moe_input.qs);
         assert(kernel->arguments[11] == (uintptr_t)w->router_input);
         assert(kernel->arguments[13] == (unsigned)rows && rows <= w->ffn_capacity);
+        assert(kernel->arguments[15] == (uintptr_t)w->dense_input.hf);
+        assert(kernel->arguments[16] == (uintptr_t)w->moe_input.hf);
         input_count++;
+    } else if (kernel == &f16_dense) {
+        assert(kernel->arguments[2]);
+        assert(groups->groupCountX == (kernel->arguments[4] + 31) / 32);
+        assert(groups->groupCountY == (kernel->arguments[5] + 15) / 16);
+        f16_dense_launches++;
+    } else if (kernel == &f16_args) {
+        assert(kernel->arguments[0] == (uintptr_t)w->routes.tile_expert);
+        assert(kernel->arguments[1] == (uintptr_t)w->routes.f16_groups);
+        assert(kernel->arguments[2] == (unsigned)(rows >= 32 && rows <= 96 ? 16 : 0));
+        assert(route_barriers == route_arg_launches * 2 + 1);
+        route_arg_launches++;
+        route_passes = 0;
     } else if (kernel == &finish_kernel) {
         assert(input_count == finish_count + 1);
         float *output = w->hidden[(layer + 1) % 2] + (size_t)start * XE_EMBD;
@@ -89,7 +108,7 @@ ze_result_t ZE_APICALL test_zeKernelSetGroupSize(ze_kernel_handle_t kernel,
 ze_result_t ZE_APICALL test_zeKernelSetArgumentValue(ze_kernel_handle_t kernel,
         uint32_t index, size_t size, const void *value) {
     test_kernel *record = (test_kernel *)kernel;
-    assert(record && index < 16 && size <= sizeof record->arguments[index]);
+    assert(record && index < sizeof record->arguments / sizeof *record->arguments && size <= sizeof record->arguments[index]);
     record->arguments[index] = 0;
     memcpy(&record->arguments[index], value, size);
     return ZE_RESULT_SUCCESS;
@@ -105,6 +124,37 @@ ze_result_t ZE_APICALL test_zeCommandListAppendLaunchKernel(
     last_kernel = kernel;
     launches++;
     batch_launch((test_kernel *)kernel, groups);
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t ZE_APICALL test_zeCommandListAppendLaunchKernelIndirect(
+        ze_command_list_handle_t commands, ze_kernel_handle_t kernel,
+        const ze_group_count_t *groups, ze_event_handle_t event,
+        uint32_t wait_count, ze_event_handle_t *waits) {
+    assert(commands && kernel == (ze_kernel_handle_t)&f16_grouped);
+    assert(!event && !wait_count && !waits && route_barriers == route_arg_launches * 2);
+    xe_prefill_workspace *w = active_workspace;
+    const uint64_t *args = f16_grouped.arguments;
+    int down = args[8] == XE_EMBD;
+    int small = f16_args.arguments[2] == 16;
+    int pass = small ? 0 : route_passes % 3;
+    const int bases[] = {0, 256, 384}, heights[] = {32, 16, 8};
+    assert(down == (route_passes >= (small ? 1u : 3u)));
+    assert(args[2] == (uintptr_t)(down ? w->expert_activation.hf : w->packed_moe.hf));
+    assert(args[6] == (uintptr_t)(w->routes.tile_expert + bases[pass]));
+    assert(args[7] == (uintptr_t)(w->routes.tile_m0 + bases[pass]));
+    assert(args[10] == (unsigned)(small ? 16 : heights[pass]));
+    assert((const void *)groups == (*w->routes.f16_groups)[down][pass]);
+    route_passes++;
+    f16_grouped_launches++;
+    return ZE_RESULT_SUCCESS;
+}
+
+ze_result_t ZE_APICALL test_zeCommandListAppendBarrier(
+        ze_command_list_handle_t commands, ze_event_handle_t event,
+        uint32_t wait_count, ze_event_handle_t *waits) {
+    assert(commands && !event && !wait_count && !waits);
+    route_barriers++;
     return ZE_RESULT_SUCCESS;
 }
 
@@ -167,14 +217,14 @@ static void q8_span(unsigned char *base, size_t bytes, unsigned char **end,
 
 static void layout_case(int rows, size_t expected_bytes) {
     xe_prefill_workspace w;
-    size_t bytes = xe_prefill_workspace_layout_rows(&w, NULL, rows);
+    size_t bytes = xe_prefill_workspace_layout_rows(&w, NULL, rows, 0);
     assert(bytes == expected_bytes && bytes % 64 == 0);
     unsigned char *memory = aligned_alloc(64, bytes + 128);
     assert(memory);
     memset(memory, 0xa5, 64);
     memset(memory + bytes + 64, 0xa5, 64);
     unsigned char *base = memory + 64, *end = base;
-    assert(xe_prefill_workspace_layout_rows(&w, base, rows) == bytes);
+    assert(xe_prefill_workspace_layout_rows(&w, base, rows, 0) == bytes);
     int ffn = rows < 512 ? rows : 512, routes = ffn * 8;
     assert(w.capacity == rows && w.ffn_capacity == ffn);
 #define SPAN(member, count) span(base, bytes, &end, w.member, (size_t)(count) * sizeof *w.member)
@@ -229,7 +279,7 @@ static void layout_case(int rows, size_t expected_bytes) {
     free(memory);
 }
 
-static void batch_cases(xe_engine *e) {
+static void batch_cases(xe_engine *e, int f16) {
     /* These handles record launch arguments; no kernel numerics run here. */
     ze_kernel_handle_t *generic[] = {
         &e->gpu.prefill_rms_scale, &e->gpu.prefill_norm_q8,
@@ -251,16 +301,40 @@ static void batch_cases(xe_engine *e) {
         *generic[i] = (ze_kernel_handle_t)&generic_kernel;
     e->gpu.prefill_ffn_input_q8 = (ze_kernel_handle_t)&input_kernel;
     e->gpu.prefill_ffn_finish = (ze_kernel_handle_t)&finish_kernel;
+    if (f16) {
+        e->gpu.f16_module = (ze_module_handle_t)(uintptr_t)1;
+        e->gpu.f16_dense = (ze_kernel_handle_t)&f16_dense;
+        e->gpu.f16_grouped = (ze_kernel_handle_t)&f16_grouped;
+        e->gpu.f16_args = (ze_kernel_handle_t)&f16_args;
+        for (int i = 0; i < XE_LAYERS; i++) {
+            xe_layer *layer = &e->layers[i];
+            layer->attn_q.blocks = layer->attn_k.blocks = layer->attn_v.blocks = XE_EMBD / 32;
+            layer->attn_o.blocks = XE_Q_HEADS *
+                (XE_IS_GLOBAL(i) ? XE_GLOBAL_HEAD_DIM : XE_SWA_HEAD_DIM) / 32;
+            layer->ffn_gate.blocks = layer->ffn_up.blocks = XE_EMBD / 32;
+            layer->ffn_down.blocks = XE_DENSE_FFN / 32;
+            layer->gate_up_exps.blocks = XE_EMBD / 32;
+            layer->down_exps.blocks = XE_EXPERT_FFN / 32;
+        }
+    }
     e->context = 4096;
     e->pool_initialized = 1;
     e->owner = pthread_self();
     xe_prefill_workspace w;
-    size_t bytes = xe_prefill_workspace_layout_rows(&w, NULL, 1120);
+    size_t bytes = xe_prefill_workspace_layout_rows(&w, NULL, 1120, f16);
     unsigned char *memory = aligned_alloc(64, bytes + 128);
     assert(memory);
     memset(memory, 0xa5, 64);
     memset(memory + bytes + 64, 0xa5, 64);
-    xe_prefill_workspace_layout_rows(&w, memory + 64, 1120);
+    assert(xe_prefill_workspace_layout_rows(&w, memory + 64, 1120, f16) == bytes);
+    if (f16) {
+        unsigned char *end = memory + 64 + 339131328;
+        xe_q8 *planes[] = {&w.attention_input, &w.heads_q8, &w.dense_input, &w.moe_input,
+                          &w.packed_moe, &w.dense_activation, &w.expert_activation};
+        for (size_t i = 0; i < sizeof planes / sizeof *planes; i++)
+            span(memory + 64, bytes, &end, planes[i]->hf, (size_t)planes[i]->n * sizeof(_Float16));
+        span(memory + 64, bytes, &end, w.routes.f16_groups, sizeof(*w.routes.f16_groups));
+    }
     float *embedding = calloc((size_t)1120 * XE_EMBD, sizeof(float));
     int32_t *tokens = calloc(e->context, sizeof(int32_t));
     float hidden[XE_EMBD];
@@ -277,6 +351,9 @@ static void batch_cases(xe_engine *e) {
         batch_rows = counts[c];
         batch_mode = c % 2 ? XE_ATTENTION_CAUSAL : XE_ATTENTION_VISUAL;
         attention_count = input_count = finish_count = copy_count = 0;
+        route_barriers = route_arg_launches = f16_dense_launches = f16_grouped_launches = 0;
+        e->gpu.f16_dense_calls = e->gpu.f16_grouped_calls = 0;
+        e->gpu.common_dense_calls = e->gpu.common_grouped_calls = 0;
         s.n_tokens = c % 2 ? 1023 : 0;
         int start = s.n_tokens;
         for (int bank = 0; bank < 2; bank++)
@@ -290,6 +367,16 @@ static void batch_cases(xe_engine *e) {
         assert(attention_count == XE_LAYERS);
         assert(finish_count == XE_LAYERS * (unsigned)((batch_rows + 511) / 512));
         assert(input_count == finish_count && copy_count == XE_GLOBAL_LAYERS * 4);
+        unsigned dense_calls = XE_LAYERS * 4 - XE_GLOBAL_LAYERS + finish_count * 3;
+        unsigned grouped_calls = finish_count * 2;
+        assert(e->gpu.f16_dense_calls == (f16 ? dense_calls : 0));
+        assert(e->gpu.common_dense_calls == (f16 ? 0 : dense_calls));
+        assert(e->gpu.f16_grouped_calls == (f16 ? grouped_calls : 0));
+        assert(e->gpu.common_grouped_calls == (f16 ? 0 : grouped_calls));
+        assert(route_arg_launches == (f16 ? finish_count : 0));
+        assert(route_barriers == route_arg_launches * 2);
+        assert(f16_dense_launches == e->gpu.f16_dense_calls);
+        assert(f16_grouped_launches >= e->gpu.f16_grouped_calls);
         assert(s.prefill_pending && s.prefill_pending_rows == batch_rows);
         assert(s.prefill_pending_hidden == w.hidden[XE_LAYERS % 2] +
                                            (size_t)(batch_rows - 1) * XE_EMBD);
@@ -339,7 +426,8 @@ int main(void) {
     layout_case(513, 222837504);
     layout_case(1024, 320738880);
     layout_case(1120, 339131328);
-    batch_cases(&e);
+    batch_cases(&e, 0);
+    batch_cases(&e, 1);
     puts("Prefill workspace layout and partial batches: PASS");
     return 0;
 }

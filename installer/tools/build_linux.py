@@ -51,8 +51,7 @@ def main():
 cd /work/source
 # Ubuntu's ocloc23 spells the Xe-LP feature baseline tgllp, not xe-lp.
 # Emit portable SPIR-V; native GPU code is still compiled at engine startup.
-ocloc compile -file xenolith.cl -device tgllp -spv_only -output xenolith_gpu -output_no_suffix -out_dir . -options '-cl-std=CL3.0' -q
-make -j2 "BASE_CFLAGS={ENGINE_CFLAGS}" "BUILD_COMMIT=$BUILD_COMMIT-local" xenolith
+make -j2 OCLOC_DEVICE=tgllp "BASE_CFLAGS={ENGINE_CFLAGS}" "BUILD_COMMIT=$BUILD_COMMIT-local" xenolith
 mkdir -p /work/artifact/bin
 cp xenolith /work/artifact/bin/xenolith
 cp LICENSE.md /work/artifact/

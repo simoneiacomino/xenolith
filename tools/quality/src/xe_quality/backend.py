@@ -81,7 +81,14 @@ def prepare(source, model, output, *, make="make", jobs=2):
     driver = source / "tools/quality/native/xenolith_driver"
     pins = dict(after)
     pins[str(driver)] = sha(driver)
-    pins[str(source / "xenolith_gpu.spv")] = sha(source / "xenolith_gpu.spv")
+    modules = next(
+        (line.partition("=")[2].split()
+         for line in build_info.splitlines() if line.startswith("GPU_SPV=")),
+        ["xenolith_gpu.spv"],
+    )
+    for name in modules:
+        module = source / name
+        pins[str(module)] = sha(module)
     libraries = command(["ldd", str(driver)], source)
     for line in libraries.splitlines():
         for part in line.split():
