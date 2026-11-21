@@ -174,6 +174,7 @@ __kernel void xe_f16_gate_up(__global const uchar *gate_q, __global const half *
             up[r][j] = (float8)0;
         }
     for (int b = 0; b < 88; ++b) {
+        #pragma unroll
         for (int side = 0; side < 2; ++side) {
             short8 x[2];
             for (int r = 0; r < 2; ++r)
