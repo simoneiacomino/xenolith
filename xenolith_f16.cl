@@ -55,6 +55,73 @@ __kernel void xe_f16_q4_dense(__global const uchar *wq, __global const half *wd,
     xe_f16_q4_body(wq,wd,activation,out,rows,columns,blocks,get_group_id(0)*32);
 }
 
+/* Full M32 x N64 workgroups. Each subgroup keeps four M8 x N16
+ * accumulators and consumes both halves of a packed Q4_0 block. */
+static inline __attribute__((always_inline)) void xe_f16_q4_m512_body(
+        __global const uchar *wq, __global const half *wd,
+        __global const half *activation, __global float *out,
+        int columns, int blocks, int half_unpack) {
+    int sg = get_sub_group_id();
+    int lane = get_sub_group_local_id();
+    int row = get_group_id(0) * 32 + (sg / 2) * 16;
+    int col = get_group_id(1) * 64 + (sg % 2) * 32 + lane;
+    float8 acc[2][2] = {{0}};
+    for (int b = 0; b < blocks; ++b) {
+        uchar16 packed[2];
+        float scale[2];
+        for (int j = 0; j < 2; ++j) {
+            int n = col + j * 16;
+            size_t group = (size_t)(n / 8) * blocks + b;
+            __global const uint *src = (__global const uint *)(wq + group * 128) + (n % 8);
+            packed[j] = as_uchar16((uint4)(src[0], src[8], src[16], src[24]));
+            scale[j] = wd[group * 8 + (n % 8)];
+        }
+        #pragma unroll
+        for (int side = 0; side < 2; ++side) {
+            short8 a[2];
+            for (int i = 0; i < 2; ++i) {
+                for (int r = 0; r < 8; ++r) {
+                    size_t m = row + i * 8 + r;
+                    a[i][r] = as_short(activation[(m * blocks + b) * 32 + side * 16 + lane]);
+                }
+            }
+            for (int j = 0; j < 2; ++j) {
+                uchar16 nibble = side ? packed[j] >> 4 : packed[j] & (uchar16)15;
+                int8 w;
+                if (half_unpack) {
+                    /* Half values from 1024 to 1039 are exact consecutive integers. */
+                    half16 integer = as_half16((ushort16)0x6400 | convert_ushort16(nibble)) - (half)1032;
+                    w = as_int8(integer * convert_half_rte(scale[j]));
+                } else {
+                    float16 weight = convert_float16(convert_int16(nibble) - 8) * scale[j];
+                    w = as_int8(convert_half16_rte(weight));
+                }
+                for (int i = 0; i < 2; ++i)
+                    acc[i][j] = intel_sub_group_f16_f16_matrix_mad_k16(a[i], w, acc[i][j]);
+            }
+        }
+    }
+    for (int r = 0; r < 16; ++r)
+        for (int j = 0; j < 2; ++j)
+            out[(size_t)(row + r) * columns + col + j * 16] = acc[r / 8][j][r % 8];
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64,1,1)))
+__kernel void xe_f16_q4_dense_m512(__global const uchar *wq, __global const half *wd,
+                                  __global const half *activation, __global float *out,
+                                  int rows, int columns, int blocks) {
+    xe_f16_q4_m512_body(wq, wd, activation, out, columns, blocks, 0);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64,1,1)))
+__kernel void xe_f16_q4_dense_m512_half(__global const uchar *wq, __global const half *wd,
+                                  __global const half *activation, __global float *out,
+                                  int rows, int columns, int blocks) {
+    xe_f16_q4_m512_body(wq, wd, activation, out, columns, blocks, 1);
+}
+
 /* Consume compact, already-produced route descriptors, with one WG per tile.
  * M16/M8 descriptors mask their tile end in addition to the expert tail. */
 __attribute__((intel_reqd_sub_group_size(16)))

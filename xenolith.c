@@ -218,10 +218,10 @@ typedef struct {
     ze_command_list_handle_t commands;
     ze_module_handle_t module;
     ze_module_handle_t f16_module;
-    ze_kernel_handle_t f16_dense, f16_grouped, f16_args;
+    ze_kernel_handle_t f16_dense, f16_dense_m512, f16_grouped, f16_args;
     ze_kernel_handle_t f16_gate_up, f16_gate_up_tiles;
     uint64_t shared_gate_up_calls, routed_gate_up_calls;
-    uint64_t f16_dense_calls, common_dense_calls;
+    uint64_t f16_dense_calls, f16_dense_m512_calls, common_dense_calls;
     uint64_t f16_grouped_calls, common_grouped_calls;
     xe_three_stage three_stage;
     ze_kernel_handle_t prefill_rms_scale;
@@ -717,7 +717,7 @@ static void xe_gpu_read_extensions(xe_gpu *gpu, xe_gpu_extensions *available) {
 
 static const char *xe_gpu_f16_unavailable(
         const xe_gpu *gpu, const xe_gpu_extensions *extensions,
-        ze_device_compute_properties_t *compute) {
+        ze_device_compute_properties_t *compute, ze_device_fp_flags_t *fp16_flags) {
     xe_intel_device_flags dp = {
         .stype = XE_INTEL_MODULE_DP_PROPERTIES
     };
@@ -727,6 +727,7 @@ static const char *xe_gpu_f16_unavailable(
     };
     xe_ze_check("zeDeviceGetModuleProperties prefill",
                 zeDeviceGetModuleProperties(gpu->device, &module));
+    *fp16_flags = module.fp16flags;
 #ifdef ZE_DEVICE_COMPUTE_DOTPRODUCT_PROPERTIES_EXT_NAME
     ze_device_compute_dotproduct_ext_properties_t dotproduct = {
         .stype = ZE_STRUCTURE_TYPE_DEVICE_COMPUTE_DOTPRODUCT_EXT_PROPERTIES
@@ -820,13 +821,22 @@ static ze_kernel_handle_t xe_gpu_load_xmx_kernel(ze_module_handle_t module,
     return kernel;
 }
 
-static void xe_gpu_init_f16(xe_engine *e, const char *reason) {
+static const char *xe_f16_dense_m512_kernel(ze_device_fp_flags_t flags) {
+    const ze_device_fp_flags_t required = ZE_DEVICE_FP_FLAG_DENORM |
+        ZE_DEVICE_FP_FLAG_INF_NAN | ZE_DEVICE_FP_FLAG_ROUND_TO_NEAREST;
+    return (flags & required) == required ? "xe_f16_q4_dense_m512_half" : "xe_f16_q4_dense_m512";
+}
+
+static void xe_gpu_init_f16(xe_engine *e, const char *reason, ze_device_fp_flags_t fp16_flags) {
     if (!reason) {
         xe_gpu *gpu = &e->gpu;
         gpu->f16_module = xe_gpu_load_module(e, "zeModuleCreate F16 ALL",
                                             _binary_xenolith_f16_spv_start,
                                             _binary_xenolith_f16_spv_end, "");
         gpu->f16_dense = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_q4_dense", 64);
+        const char *dense_kernel = xe_f16_dense_m512_kernel(fp16_flags);
+        gpu->f16_dense_m512 = xe_gpu_load_xmx_kernel(gpu->f16_module, dense_kernel, 64);
+        fprintf(stderr, "XE_QUALITY_DISPATCH dense_m512_kernel=%s\n", dense_kernel);
         gpu->f16_grouped = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_q4_descriptors", 64);
         gpu->f16_args = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_descriptor_args", 64);
         gpu->f16_gate_up = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_gate_up", 64);
@@ -978,11 +988,12 @@ static void xe_gpu_init(xe_engine *e) {
     xe_gpu_extensions extensions = {0};
     xe_gpu_read_extensions(&e->gpu, &extensions);
     ze_device_compute_properties_t compute = {.stype = ZE_STRUCTURE_TYPE_DEVICE_COMPUTE_PROPERTIES};
-    const char *f16_unavailable = xe_gpu_f16_unavailable(&e->gpu, &extensions, &compute);
+    ze_device_fp_flags_t fp16_flags;
+    const char *f16_unavailable = xe_gpu_f16_unavailable(&e->gpu, &extensions, &compute, &fp16_flags);
     e->gpu.module = xe_gpu_load_module(e, "zeModuleCreate common",
                                       _binary_xenolith_gpu_spv_start,
                                       _binary_xenolith_gpu_spv_end, "");
-    xe_gpu_init_f16(e, f16_unavailable);
+    xe_gpu_init_f16(e, f16_unavailable, fp16_flags);
     xe_three_stage_init(e, &extensions, &compute, f16_unavailable);
 
     e->gpu.vision.module = e->gpu.module;
@@ -1127,8 +1138,11 @@ static void xe_gpu_destroy(xe_engine *e) {
         fprintf(stderr, "XE_QUALITY_DISPATCH gate_up shared_fused=%llu routed_fused=%llu\n",
                 (unsigned long long)e->gpu.shared_gate_up_calls,
                 (unsigned long long)e->gpu.routed_gate_up_calls);
+    if (e->gpu.f16_dense_m512)
+        fprintf(stderr, "XE_QUALITY_DISPATCH dense_m512 calls=%llu\n",
+                (unsigned long long)e->gpu.f16_dense_m512_calls);
     const ze_kernel_handle_t f16_kernels[] = {
-        e->gpu.f16_dense, e->gpu.f16_grouped, e->gpu.f16_args,
+        e->gpu.f16_dense, e->gpu.f16_dense_m512, e->gpu.f16_grouped, e->gpu.f16_args,
         e->gpu.f16_gate_up, e->gpu.f16_gate_up_tiles
     };
     xe_gpu_destroy_module(e->gpu.f16_module, f16_kernels, sizeof f16_kernels / sizeof *f16_kernels);
@@ -1333,7 +1347,8 @@ static void __attribute__((unused)) xe_prefill_projection_append(xe_engine *e, c
                                          int rows, int columns, int n64) {
     if (e->gpu.f16_dense && input->hf && rows > 0 && columns > 0 &&
         weight->blocks > 0 && (size_t)rows * weight->blocks * 32 <= (size_t)input->n) {
-        ze_kernel_handle_t kernel = e->gpu.f16_dense;
+        int full_tile = e->gpu.f16_dense_m512 && rows == 512 && columns % 64 == 0;
+        ze_kernel_handle_t kernel = full_tile ? e->gpu.f16_dense_m512 : e->gpu.f16_dense;
         xe_gpu_pointer_arg(kernel, 0, weight->qs);
         xe_gpu_pointer_arg(kernel, 1, weight->d);
         xe_gpu_pointer_arg(kernel, 2, input->hf);
@@ -1342,11 +1357,12 @@ static void __attribute__((unused)) xe_prefill_projection_append(xe_engine *e, c
         xe_gpu_int_arg(kernel, 5, columns);
         xe_gpu_int_arg(kernel, 6, weight->blocks);
         ze_group_count_t groups = {(uint32_t)(rows + 31) / 32,
-                                   (uint32_t)(columns + 15) / 16, 1};
+                                   full_tile ? (uint32_t)columns / 64 : (uint32_t)(columns + 15) / 16, 1};
         xe_ze_check("zeCommandListAppendLaunchKernel F16 dense projection",
                     zeCommandListAppendLaunchKernel(e->gpu.commands, kernel,
                                                     &groups, NULL, 0, NULL));
         e->gpu.f16_dense_calls++;
+        e->gpu.f16_dense_m512_calls += full_tile;
         return;
     }
 

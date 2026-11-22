@@ -19,7 +19,12 @@ The build embeds three SPIR-V modules in the executable. The offline compiler
 uses Xe-LP for the common kernels, DG2 for F16 projections and PVC for
 three-stage attention. Level Zero compiles for the selected GPU at startup.
 Xenolith selects the XMX paths automatically based on device capabilities and
-prefill shape. On the F16 path the routed experts fuse the gate and up
+prefill shape. Dense Q4 projections on the F16 path use 32 × 64 workgroup
+tiles for 512-row chunks when the output width is divisible by 64. Shorter
+chunks use the general dense kernel. The specialized kernel decodes Q4
+weights in FP16 on devices that support denormals, infinity, NaN and
+round-to-nearest in FP16. Other XMX devices decode the same tile in FP32.
+Both paths accumulate in FP32. The routed experts fuse the gate and up
 projections with GELU and multiplication. The shared expert uses the same
 kernel for full 512-row FFN chunks. Shorter shared chunks use separate
 projections. The three-stage path reserves up to 512 MiB of shared scratch
