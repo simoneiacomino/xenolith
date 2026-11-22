@@ -14,6 +14,9 @@ from .fixture_reference import file_hash, write_json
 
 COMMIT = "f0458bd05e698306ce423b1850164042112f59c4"
 ARCHIVE_SHA256 = "8e13888498d8e2e9723b7662dd40985cdb79d94dbfc4841212ba521d5cfb924a"
+PANTHER_COMMIT = "b052049276778d47eb216739c9e1537d764c5585"
+SOURCE_ARCHIVES = {COMMIT: ARCHIVE_SHA256,
+                   PANTHER_COMMIT: "04e09893c7049b67bbffaad8f8280c8c8ede5b83a39abb0e48f2582b62dc88d6"}
 OPTIONS = ["-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=ON", "-DGGML_CPU=ON",
            "-DGGML_SYCL=OFF", "-DGGML_CUDA=OFF", "-DGGML_VULKAN=OFF", "-DGGML_BLAS=OFF",
            "-DLLAMA_BUILD_APP=OFF", "-DLLAMA_BUILD_COMMON=OFF", "-DLLAMA_CURL=OFF",
@@ -54,9 +57,16 @@ def runtime_probe(driver, output):
 
 
 def prepare(source, archive, driver_source, model, output, jobs=8,
-            profile="vulkan", device="Vulkan0", cc="gcc", cxx="g++"):
+            profile="vulkan", device="Vulkan0", cc="gcc", cxx="g++", *,
+            source_commit=COMMIT, flash_attn="off"):
     options = profile_options(profile)
     vulkan = profile == "vulkan"
+    if source_commit not in SOURCE_ARCHIVES or flash_attn not in ("off", "on"):
+        raise ValueError("unknown llama revision or Flash Attention mode")
+    if not vulkan and (source_commit != COMMIT or flash_attn != "off"):
+        raise ValueError("the historical CPU profile requires its original revision and settings")
+    if source_commit == PANTHER_COMMIT:
+        options.extend(["-DLLAMA_BUILD_MTMD=OFF", "-DLLAMA_BUILD_SERVER=OFF"])
     if not re.fullmatch(r"Vulkan[0-9]+", device):
         raise ValueError("device must be an explicit Vulkan device name (e.g. Vulkan0)")
     output = Path(output).absolute()
@@ -66,7 +76,7 @@ def prepare(source, archive, driver_source, model, output, jobs=8,
         raise ValueError("provide exactly one pinned checkout or archive")
     output.mkdir(parents=True)
     if archive:
-        if file_hash(archive) != ARCHIVE_SHA256:
+        if file_hash(archive) != SOURCE_ARCHIVES[source_commit]:
             raise ValueError("llama source archive identity mismatch")
         source = output / "source"
         source.mkdir()
@@ -74,7 +84,7 @@ def prepare(source, archive, driver_source, model, output, jobs=8,
             stream.extractall(source, filter="data")
     else:
         source = Path(source).resolve()
-        if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip() != COMMIT:
+        if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip() != source_commit:
             raise ValueError("wrong llama source commit")
         if subprocess.check_output(["git", "status", "--porcelain"], cwd=source, text=True).strip():
             raise ValueError("llama source checkout must be clean")
@@ -125,6 +135,7 @@ def prepare(source, archive, driver_source, model, output, jobs=8,
         driver = output / "llama-driver"
         argv = [tools["g++"], "-O2", "-I"+str(source/"include"), "-I"+str(source/"ggml/include"),
                 *(["-I"+vulkan_include, "-DXE_QUALITY_VULKAN", '-DXE_QUALITY_DEVICE="'+device+'"'] if vulkan else []),
+                *(["-DXE_QUALITY_FLASH_ATTN_ON"] if flash_attn == "on" else []),
                 str(driver_source), "-Wl,--start-group", *libraries, "-Wl,--end-group",
                 *([vulkan_library] if vulkan else []), "-fopenmp", "-pthread", "-lm", "-ldl", "-o", str(driver)]
         subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=300)
@@ -150,7 +161,7 @@ def prepare(source, archive, driver_source, model, output, jobs=8,
               "other_parameters": "Unmodified defaults at the pinned upstream commit; no sampler"}
     if vulkan:
         config.update(n_gpu_layers=999, devices=[device], split_mode="NONE", main_gpu=0,
-                      offload_kqv=True, op_offload=True, flash_attn_type="OFF")
+                      offload_kqv=True, op_offload=True, flash_attn_type=flash_attn.upper())
     cpu = {}
     if Path("/proc/cpuinfo").is_file():
         for line in Path("/proc/cpuinfo").read_text().split("\n\n")[0].splitlines():
@@ -165,7 +176,7 @@ def prepare(source, archive, driver_source, model, output, jobs=8,
                         "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS", "XDG_RUNTIME_DIR"}
     environment_keys.update(k for k in os.environ if k.startswith(("GGML_VK_", "VK_", "LD_")))
     result = {"schema": "xe-quality-llama-backend-v1", "backend": "llama.cpp Vulkan" if vulkan else "llama.cpp CPU",
-              "source_commit": COMMIT, "driver": str(driver), "driver_sha256": file_hash(driver),
+              "source_commit": source_commit, "driver": str(driver), "driver_sha256": file_hash(driver),
               "weights_sha256": file_hash(model), "input_pins": pins, "build_argv": commands,
               "public_profile": {"profile": profile, "configuration": config, "vulkan_runtime": runtime, "toolchain": versions,
                   "platform": platform.platform(), "cpu": cpu,
@@ -174,7 +185,7 @@ def prepare(source, archive, driver_source, model, output, jobs=8,
                   "build_environment": {k: os.environ.get(k) for k in
                       ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "PATH", "VULKAN_SDK", "CMAKE_LIBRARY_PATH", "CMAKE_PREFIX_PATH")},
                   "cmake_options": options, "wrapper_sha256": file_hash(driver_source),
-                  "source_archive_sha256": ARCHIVE_SHA256 if archive else None,
+                  "source_archive_sha256": SOURCE_ARCHIVES[source_commit] if archive else None,
                   "cmake_cache_sha256": file_hash(build/"CMakeCache.txt"),
                   "builder_sha256": file_hash(__file__)}}
     write_json(output / "backend.json", result)
@@ -191,11 +202,14 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--profile", choices=("vulkan", "cpu-historical"), default="vulkan")
     parser.add_argument("--device", default="Vulkan0")
+    parser.add_argument("--source-commit", choices=tuple(SOURCE_ARCHIVES), default=COMMIT)
+    parser.add_argument("--flash-attn", choices=("off", "on"), default="off", help="Vulkan Flash Attention mode")
     parser.add_argument("--cc", default="gcc")
     parser.add_argument("--cxx", default="g++")
     args = parser.parse_args(argv)
     prepare(args.source, args.source_archive, args.driver_source, args.model, args.output, args.jobs,
-            args.profile, args.device, args.cc, args.cxx)
+            args.profile, args.device, args.cc, args.cxx, source_commit=args.source_commit,
+            flash_attn=args.flash_attn)
     return 0
 
 

@@ -255,7 +255,7 @@ def dispatch_lines(path):
     return [line.strip() for line in lines
             if line.lstrip().startswith("XE_QUALITY_DISPATCH ")
             or any(field in line for field in
-                   ("XE_QUALITY_VULKAN ", "offloaded ", "flash_attn", "Flash Attention", "flash attention",
+                   ("XE_QUALITY_VULKAN ", "Vulkan FA requested=", "offloaded ", "flash_attn", "Flash Attention", "flash attention",
                     "compute buffer size", "n_ctx ", "n_ctx_per_seq ",
                     "n_batch ", "n_ubatch ", "type_k =", "type_v ="))]
 
@@ -263,29 +263,43 @@ def dispatch_lines(path):
 def validate_vulkan_dispatch(profile, dispatch):
     config = profile.get("configuration", {})
     devices = config.get("devices")
+    mode = config.get("flash_attn_type")
     if (profile.get("profile") != "vulkan" or not isinstance(devices, list)
             or len(devices) != 1 or not re.fullmatch(r"Vulkan[0-9]+", devices[0])
             or config.get("n_gpu_layers") != 999
-            or config.get("flash_attn_type") != "OFF"
+            or mode not in ("OFF", "ON")
             or config.get("offload_kqv") is not True or config.get("op_offload") is not True):
-        raise ValueError("explicit full-offload Vulkan FA OFF profile required")
+        raise ValueError("explicit full-offload Vulkan FA mode required")
     identities = [line for line in profile.get("vulkan_runtime", {}).get("identity", [])
                   if line.startswith("XE_QUALITY_VULKAN device=")]
     identity_pattern = (r"XE_QUALITY_VULKAN device=" + re.escape(devices[0])
         + r" description=.+ vendor_id=\d+ device_id=\d+ driver_version=\d+ api_version=\d+ physical_type=\d+")
     if len(identities) != 1 or not re.fullmatch(identity_pattern, identities[0]):
         raise ValueError("pinned Vulkan device identity required")
-    marker = "XE_QUALITY_VULKAN dispatch=full-layer-offload flash_attn=OFF offload_kqv=1 op_offload=1"
+    marker = f"XE_QUALITY_VULKAN dispatch=full-layer-offload flash_attn={mode} offload_kqv=1 op_offload=1"
+    acquisition_marker = f"Vulkan FA requested={mode.lower()}, K/V=f16, full layer and KQV/op offload"
+    context_modes = ("enabled", "1") if mode == "ON" else ("disabled", "0")
     if not dispatch:
         raise ValueError("Vulkan dispatch evidence missing")
     for lines in dispatch.values():
         actual = [line for line in lines if line.startswith("XE_QUALITY_VULKAN device=")]
         counts = [tuple(map(int, match)) for line in lines
                   for match in re.findall(r"offloaded (\d+)/(\d+) layers to GPU", line)]
-        if (actual != identities or lines.count(marker) != 1 or not counts
+        requests = [line for line in lines if line.startswith(
+            ("XE_QUALITY_VULKAN dispatch=", "Vulkan FA requested="))]
+        states = [m[1] for line in lines if not line.startswith("XE_QUALITY_VULKAN ")
+                  for m in re.finditer(r"\bflash_attn\s*=\s*(\w+)\b", line)]
+        # Upstream probes the separate "Flash Attention over K/V rows" optimization too.
+        opposite = "disabled" if mode == "ON" else "enabled"
+        fallback = any(
+            re.search(r"\bflash attention\b.*\b" + opposite + r"\b", line, re.IGNORECASE)
+            for line in lines if mode == "OFF" or "flash attention over k/v rows" not in line.lower())
+        overrides = any("flash_attn" in line and ("forcing off" in line or "does not match" in line)
+                        for line in lines)
+        if (actual != identities or requests not in ([marker], [acquisition_marker]) or not counts
                 or any(a <= 0 or a != b for a, b in counts)
-                or any(re.search(r"(?:Flash Attention|flash attention).*enabled|flash_attn\s*=\s*1(?:\s|$)", line)
-                       for line in lines)):
+                or ((mode == "ON" or requests == [acquisition_marker]) and not states)
+                or any(state not in context_modes for state in states) or fallback or overrides):
             raise ValueError("Vulkan actual offload/device/FA dispatch mismatch")
 
 
