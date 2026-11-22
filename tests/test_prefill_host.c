@@ -21,7 +21,7 @@ typedef struct {
 
 static test_kernel causal_kernel, visual_kernel, global_kernel;
 static test_kernel generic_kernel, input_kernel, finish_kernel;
-static test_kernel f16_dense, f16_dense_m512, f16_grouped, f16_args, f16_gate_up, f16_gate_up_tiles;
+static test_kernel f16_dense, f16_dense_m512, f16_grouped, f16_args, f16_gate_up, f16_expert_tiles, f16_down;
 static const xe_layer *batch_layers;
 static unsigned shared_launches, routed_launches, gate_tile_launches;
 static int batch_fused;
@@ -82,11 +82,11 @@ static void batch_launch(test_kernel *kernel, const ze_group_count_t *groups) {
         assert(args[4] == (uintptr_t)w->dense_input.hf && args[5] == (uintptr_t)w->dense_activation.hf);
         assert(!args[6] && !args[7] && args[8] == XE_DENSE_FFN && !args[9]);
         shared_launches++;
-    } else if (kernel == &f16_gate_up_tiles) {
+    } else if (kernel == &f16_expert_tiles) {
         const uint64_t *args = kernel->arguments;
         assert(groups->groupCountX == 1 && groups->groupCountY == 1);
         assert(args[0] == (uintptr_t)w->routes.expert_count && args[1] == (uintptr_t)w->routes.token_offset);
-        assert(args[2] == (uintptr_t)w->routes.gate_up_tiles && args[3] == (uintptr_t)w->routes.gate_up_grid);
+        assert(args[2] == (uintptr_t)w->routes.expert_tiles && args[3] == (uintptr_t)w->routes.expert_grids);
         assert(route_barriers == 2 * route_arg_launches + gate_tile_launches);
         gate_tile_launches++;
     } else if (kernel == &f16_args) {
@@ -173,14 +173,24 @@ ze_result_t ZE_APICALL test_zeCommandListAppendLaunchKernelIndirect(
         const xe_q4 *weight = &batch_layers[finish_count / ((batch_rows + 511) / 512)].gate_up_exps;
         const uint64_t *args = f16_gate_up.arguments;
         assert(gate_tile_launches == routed_launches + 1);
-        assert(groups == w->routes.gate_up_grid);
+        assert(groups == &w->routes.expert_grids->gate_up);
         assert(args[0] == (uintptr_t)weight->qs && args[1] == (uintptr_t)weight->d);
         assert(args[2] == (uintptr_t)(weight->qs + XE_EXPERT_FFN * XE_EMBD / 2));
         assert(args[3] == (uintptr_t)(weight->d + XE_EXPERT_FFN * XE_EMBD / 32));
         assert(args[4] == (uintptr_t)w->packed_moe.hf && args[5] == (uintptr_t)w->expert_activation.hf);
-        assert(args[6] == (uintptr_t)w->routes.gate_up_tiles && args[7] == (uintptr_t)w->routes.token_offset);
+        assert(args[6] == (uintptr_t)w->routes.expert_tiles && args[7] == (uintptr_t)w->routes.token_offset);
         assert(args[8] == XE_EXPERT_FFN && args[9] == 2 * XE_EXPERT_FFN);
         routed_launches++;
+        return ZE_RESULT_SUCCESS;
+    }
+    if (kernel == (ze_kernel_handle_t)&f16_down) {
+        const xe_q4 *weight = &batch_layers[finish_count / ((batch_rows + 511) / 512)].down_exps;
+        const uint64_t *args = f16_down.arguments;
+        assert(batch_fused && groups == &w->routes.expert_grids->down);
+        assert(args[0] == (uintptr_t)weight->qs && args[1] == (uintptr_t)weight->d);
+        assert(args[2] == (uintptr_t)w->expert_activation.hf && args[3] == (uintptr_t)w->expert_down);
+        assert(args[4] == (uintptr_t)w->routes.expert_tiles && args[5] == (uintptr_t)w->routes.token_offset);
+        f16_grouped_launches++;
         return ZE_RESULT_SUCCESS;
     }
     assert(kernel == (ze_kernel_handle_t)&f16_grouped);
@@ -280,7 +290,7 @@ static void layout_case(int rows, size_t expected_bytes) {
     memset(memory + bytes + 64, 0xa5, 64);
     unsigned char *base = memory + 64, *end = base;
     assert(xe_prefill_workspace_layout_rows(&w, base, rows, 0) == bytes);
-    assert(!w.routes.f16_groups && !w.routes.gate_up_tiles && !w.routes.gate_up_grid);
+    assert(!w.routes.f16_groups && !w.routes.expert_tiles && !w.routes.expert_grids);
     int ffn = rows < 512 ? rows : 512, routes = ffn * 8;
     assert(w.capacity == rows && w.ffn_capacity == ffn);
 #define SPAN(member, count) span(base, bytes, &end, w.member, (size_t)(count) * sizeof *w.member)
@@ -361,11 +371,12 @@ static void batch_cases(xe_engine *e, int f16) {
     if (f16) {
         static uint8_t gate_weights[XE_EXPERT_FFN * XE_EMBD / 2 + 1];
         static uint16_t gate_scales[XE_EXPERT_FFN * XE_EMBD / 32 + 1];
-        e->gpu.f16_gate_up_tiles = (ze_kernel_handle_t)&f16_gate_up_tiles;
+        e->gpu.f16_expert_tiles = (ze_kernel_handle_t)&f16_expert_tiles;
         e->gpu.f16_module = (ze_module_handle_t)(uintptr_t)1;
         e->gpu.f16_dense = (ze_kernel_handle_t)&f16_dense;
         e->gpu.f16_dense_m512 = (ze_kernel_handle_t)&f16_dense_m512;
         e->gpu.f16_grouped = (ze_kernel_handle_t)&f16_grouped;
+        e->gpu.f16_routed_down = (ze_kernel_handle_t)&f16_down;
         e->gpu.f16_args = (ze_kernel_handle_t)&f16_args;
         for (int i = 0; i < XE_LAYERS; i++) {
             xe_layer *layer = &e->layers[i];
@@ -379,6 +390,8 @@ static void batch_cases(xe_engine *e, int f16) {
             layer->ffn_up.qs = gate_weights + 1;
             layer->ffn_up.d = gate_scales + 1;
             layer->gate_up_exps.blocks = XE_EMBD / 32;
+            layer->down_exps.qs = gate_weights + 2;
+            layer->down_exps.d = gate_scales + 2;
             layer->down_exps.blocks = XE_EXPERT_FFN / 32;
         }
     }
@@ -399,9 +412,9 @@ static void batch_cases(xe_engine *e, int f16) {
         for (size_t i = 0; i < sizeof planes / sizeof *planes; i++)
             span(memory + 64, bytes, &end, planes[i]->hf, (size_t)planes[i]->n * sizeof(_Float16));
         span(memory + 64, bytes, &end, w.routes.f16_groups, sizeof(*w.routes.f16_groups));
-        span(memory + 64, bytes, &end, w.routes.gate_up_tiles,
-             (512 * XE_EXPERTS_USED / 32 + XE_EXPERTS) * sizeof(*w.routes.gate_up_tiles));
-        span(memory + 64, bytes, &end, w.routes.gate_up_grid, sizeof(*w.routes.gate_up_grid));
+        span(memory + 64, bytes, &end, w.routes.expert_tiles,
+             (512 * XE_EXPERTS_USED / 32 + XE_EXPERTS) * sizeof(*w.routes.expert_tiles));
+        span(memory + 64, bytes, &end, w.routes.expert_grids, sizeof(*w.routes.expert_grids));
     }
     float *embedding = calloc((size_t)1120 * XE_EMBD, sizeof(float));
     int32_t *tokens = calloc(e->context, sizeof(int32_t));
@@ -424,6 +437,7 @@ static void batch_cases(xe_engine *e, int f16) {
         xe_test_prefill_tile_rows = cases[c].forced_tile;
         batch_fused = f16 && !cases[c].disable_fusion;
         e->gpu.f16_gate_up = batch_fused ? (ze_kernel_handle_t)&f16_gate_up : NULL;
+        e->gpu.routed_down_calls = 0;
         shared_launches = routed_launches = gate_tile_launches = 0;
         e->gpu.shared_gate_up_calls = e->gpu.routed_gate_up_calls = 0;
         batch_mode = c % 2 ? XE_ATTENTION_CAUSAL : XE_ATTENTION_VISUAL;
@@ -452,6 +466,7 @@ static void batch_cases(xe_engine *e, int f16) {
         unsigned grouped_calls = finish_count * 2;
         assert(shared_launches == shared && routed_launches == routed && gate_tile_launches == routed);
         assert(e->gpu.shared_gate_up_calls == shared && e->gpu.routed_gate_up_calls == routed);
+        assert(e->gpu.routed_down_calls == routed);
         assert(e->gpu.f16_dense_calls == (f16 ? dense_calls - 2 * shared : 0));
         unsigned full_attention = batch_rows == 512 ? XE_LAYERS * 4 - XE_GLOBAL_LAYERS : 0;
         unsigned full_ffn = (batch_rows / 512) * XE_LAYERS * (batch_fused ? 1 : 3);
@@ -462,7 +477,8 @@ static void batch_cases(xe_engine *e, int f16) {
         assert(route_arg_launches == (f16_routes ? finish_count : 0));
         assert(route_barriers == route_arg_launches * 2 + routed);
         assert(f16_dense_launches == e->gpu.f16_dense_calls);
-        assert(f16_grouped_launches >= e->gpu.f16_grouped_calls);
+        if (routed) assert(f16_grouped_launches == routed);
+        else assert(f16_grouped_launches >= e->gpu.f16_grouped_calls);
         assert(s.prefill_pending && s.prefill_pending_rows == batch_rows);
         assert(s.prefill_pending_hidden == w.hidden[XE_LAYERS % 2] +
                                            (size_t)(batch_rows - 1) * XE_EMBD);

@@ -25,8 +25,11 @@ chunks use the general dense kernel. The specialized kernel decodes Q4
 weights in FP16 on devices that support denormals, infinity, NaN and
 round-to-nearest in FP16. Other XMX devices decode the same tile in FP32.
 Both paths accumulate in FP32. The routed experts fuse the gate and up
-projections with GELU and multiplication. The shared expert uses the same
-kernel for full 512-row FFN chunks. Shorter shared chunks use separate
+projections with GELU and multiplication. Their down projection reuses the same
+expert row tiles in one indirect launch per layer and FFN chunk. Each workgroup
+covers up to 32 assigned rows and 64 output columns, including partial expert
+tiles. The shared expert uses the fused gate/up kernel for full 512-row FFN
+chunks. Shorter shared chunks use separate
 projections. The three-stage path reserves up to 512 MiB of shared scratch
 across both surfaces when enabled. `make quality-build-info` lists the embedded
 modules. Lines beginning with `XE_QUALITY_DISPATCH` report the selected paths

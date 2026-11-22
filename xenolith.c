@@ -219,8 +219,8 @@ typedef struct {
     ze_module_handle_t module;
     ze_module_handle_t f16_module;
     ze_kernel_handle_t f16_dense, f16_dense_m512, f16_grouped, f16_args;
-    ze_kernel_handle_t f16_gate_up, f16_gate_up_tiles;
-    uint64_t shared_gate_up_calls, routed_gate_up_calls;
+    ze_kernel_handle_t f16_gate_up, f16_expert_tiles, f16_routed_down;
+    uint64_t shared_gate_up_calls, routed_gate_up_calls, routed_down_calls;
     uint64_t f16_dense_calls, f16_dense_m512_calls, common_dense_calls;
     uint64_t f16_grouped_calls, common_grouped_calls;
     xe_three_stage three_stage;
@@ -821,10 +821,10 @@ static ze_kernel_handle_t xe_gpu_load_xmx_kernel(ze_module_handle_t module,
     return kernel;
 }
 
-static const char *xe_f16_dense_m512_kernel(ze_device_fp_flags_t flags) {
+static int xe_f16_native_unpack(ze_device_fp_flags_t flags) {
     const ze_device_fp_flags_t required = ZE_DEVICE_FP_FLAG_DENORM |
         ZE_DEVICE_FP_FLAG_INF_NAN | ZE_DEVICE_FP_FLAG_ROUND_TO_NEAREST;
-    return (flags & required) == required ? "xe_f16_q4_dense_m512_half" : "xe_f16_q4_dense_m512";
+    return (flags & required) == required;
 }
 
 static void xe_gpu_init_f16(xe_engine *e, const char *reason, ze_device_fp_flags_t fp16_flags) {
@@ -834,13 +834,17 @@ static void xe_gpu_init_f16(xe_engine *e, const char *reason, ze_device_fp_flags
                                             _binary_xenolith_f16_spv_start,
                                             _binary_xenolith_f16_spv_end, "");
         gpu->f16_dense = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_q4_dense", 64);
-        const char *dense_kernel = xe_f16_dense_m512_kernel(fp16_flags);
+        int native_unpack = xe_f16_native_unpack(fp16_flags);
+        const char *dense_kernel = native_unpack ? "xe_f16_q4_dense_m512_half" : "xe_f16_q4_dense_m512";
         gpu->f16_dense_m512 = xe_gpu_load_xmx_kernel(gpu->f16_module, dense_kernel, 64);
         fprintf(stderr, "XE_QUALITY_DISPATCH dense_m512_kernel=%s\n", dense_kernel);
         gpu->f16_grouped = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_q4_descriptors", 64);
         gpu->f16_args = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_descriptor_args", 64);
         gpu->f16_gate_up = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_gate_up", 64);
-        gpu->f16_gate_up_tiles = xe_gpu_load_kernel(gpu->f16_module, "xe_f16_gate_up_tiles", 1);
+        gpu->f16_expert_tiles = xe_gpu_load_kernel(gpu->f16_module, "xe_f16_expert_tiles", 1);
+        const char *down_kernel = native_unpack ? "xe_f16_routed_down_half" : "xe_f16_routed_down";
+        gpu->f16_routed_down = xe_gpu_load_xmx_kernel(gpu->f16_module, down_kernel, 64);
+        fprintf(stderr, "XE_QUALITY_DISPATCH routed_down_kernel=%s\n", down_kernel);
     }
     fprintf(stderr, "XE_QUALITY_DISPATCH projections=%s reason=%s\n",
             reason ? "common" : "f16-all", reason ? reason : "supported");
@@ -1141,9 +1145,12 @@ static void xe_gpu_destroy(xe_engine *e) {
     if (e->gpu.f16_dense_m512)
         fprintf(stderr, "XE_QUALITY_DISPATCH dense_m512 calls=%llu\n",
                 (unsigned long long)e->gpu.f16_dense_m512_calls);
+    if (e->gpu.f16_routed_down)
+        fprintf(stderr, "XE_QUALITY_DISPATCH routed_down calls=%llu\n",
+                (unsigned long long)e->gpu.routed_down_calls);
     const ze_kernel_handle_t f16_kernels[] = {
         e->gpu.f16_dense, e->gpu.f16_dense_m512, e->gpu.f16_grouped, e->gpu.f16_args,
-        e->gpu.f16_gate_up, e->gpu.f16_gate_up_tiles
+        e->gpu.f16_gate_up, e->gpu.f16_expert_tiles, e->gpu.f16_routed_down
     };
     xe_gpu_destroy_module(e->gpu.f16_module, f16_kernels, sizeof f16_kernels / sizeof *f16_kernels);
     xe_three_stage_destroy(e);
@@ -1811,14 +1818,21 @@ static void __attribute__((unused)) xe_prefill_router_append(
 }
 
 typedef struct {
+    ze_group_count_t gate_up;
+    uint32_t padding;
+    ze_group_count_t down;
+} xe_expert_grids;
+_Static_assert(offsetof(xe_expert_grids, down) == 4 * sizeof(uint32_t), "expert grid record stride");
+
+typedef struct {
     int *expert_count;
     int *token_offset;
     int *cursor;
     int *tile_expert;
     int *tile_m0;
     uint32_t (*f16_groups)[2][3][4]; /* gate+up/down, route pass, XYZ/padding */
-    int (*gate_up_tiles)[2];
-    ze_group_count_t *gate_up_grid;
+    int (*expert_tiles)[2];
+    xe_expert_grids *expert_grids;
     int *packed_route;
     int *route_packed;
 } xe_prefill_routes;
@@ -2581,8 +2595,8 @@ static size_t xe_prefill_workspace_layout_rows(
     w->moe_output = xe_workspace_take(
         &a, (size_t)ffn_rows * XE_EMBD * sizeof(float));
     w->routes.f16_groups = NULL;
-    w->routes.gate_up_tiles = NULL;
-    w->routes.gate_up_grid = NULL;
+    w->routes.expert_tiles = NULL;
+    w->routes.expert_grids = NULL;
     if (f16) {
         xe_q8 *planes[] = {&w->attention_input, &w->heads_q8, &w->dense_input,
                           &w->moe_input, &w->packed_moe, &w->dense_activation,
@@ -2594,8 +2608,8 @@ static size_t xe_prefill_workspace_layout_rows(
         w->routes.f16_groups = xe_workspace_take(&a, sizeof(*w->routes.f16_groups));
         /* Full tiles consume 32 routes each, plus at most one tail per expert. */
         size_t max_tiles = routes / 32 + XE_EXPERTS;
-        w->routes.gate_up_tiles = xe_workspace_take(&a, max_tiles * sizeof(*w->routes.gate_up_tiles));
-        w->routes.gate_up_grid = xe_workspace_take(&a, sizeof(*w->routes.gate_up_grid));
+        w->routes.expert_tiles = xe_workspace_take(&a, max_tiles * sizeof(*w->routes.expert_tiles));
+        w->routes.expert_grids = xe_workspace_take(&a, sizeof(*w->routes.expert_grids));
     }
     return (a.pos + 63) & ~(size_t)63;
 }
@@ -2802,18 +2816,18 @@ static int xe_prefill_routed_gate_up_append(xe_engine *e, const xe_layer *layer,
                                             xe_prefill_workspace *w, int rows) {
     const xe_prefill_routes *route = &w->routes;
     ze_kernel_handle_t kernel = e->gpu.f16_gate_up;
-    ze_kernel_handle_t descriptors = e->gpu.f16_gate_up_tiles;
+    ze_kernel_handle_t descriptors = e->gpu.f16_expert_tiles;
     if (!kernel || !descriptors || !e->gpu.f16_grouped ||
         !w->packed_moe.hf || !w->expert_activation.hf ||
-        !route->gate_up_tiles || !route->gate_up_grid ||
+        !route->expert_tiles || !route->expert_grids ||
         layer->gate_up_exps.blocks != XE_EMBD / 32 || layer->down_exps.blocks != XE_EXPERT_FFN / 32 ||
         !xe_prefill_f16_routes(route, rows, xe_prefill_route_tile_rows(rows)))
         return 0;
 
     xe_gpu_pointer_arg(descriptors, 0, route->expert_count);
     xe_gpu_pointer_arg(descriptors, 1, route->token_offset);
-    xe_gpu_pointer_arg(descriptors, 2, route->gate_up_tiles);
-    xe_gpu_pointer_arg(descriptors, 3, route->gate_up_grid);
+    xe_gpu_pointer_arg(descriptors, 2, route->expert_tiles);
+    xe_gpu_pointer_arg(descriptors, 3, route->expert_grids);
     const ze_group_count_t one = {1, 1, 1};
     xe_ze_check("zeCommandListAppendLaunchKernel F16 gate/up tiles",
                 zeCommandListAppendLaunchKernel(e->gpu.commands, descriptors, &one, NULL, 0, NULL));
@@ -2826,9 +2840,9 @@ static int xe_prefill_routed_gate_up_append(xe_engine *e, const xe_layer *layer,
     up.qs += (size_t)(XE_EXPERT_FFN / 8) * gate->blocks * 128;
     up.d += (size_t)XE_EXPERT_FFN * gate->blocks;
     xe_prefill_gate_up_args(kernel, gate, &up, w->packed_moe.hf, w->expert_activation.hf,
-                            route->gate_up_tiles, route->token_offset, XE_EXPERT_FFN, 2 * XE_EXPERT_FFN);
+                            route->expert_tiles, route->token_offset, XE_EXPERT_FFN, 2 * XE_EXPERT_FFN);
     xe_ze_check("zeCommandListAppendLaunchKernelIndirect F16 routed gate/up",
-                zeCommandListAppendLaunchKernelIndirect(e->gpu.commands, kernel, route->gate_up_grid,
+                zeCommandListAppendLaunchKernelIndirect(e->gpu.commands, kernel, &route->expert_grids->gate_up,
                                                         NULL, 0, NULL));
     e->gpu.routed_gate_up_calls++;
     return 1;
@@ -2862,7 +2876,20 @@ static void __attribute__((unused)) xe_prefill_ffn_append(
                              w->route_expert, w->route_weight, rows);
     xe_prefill_route_append(e, &w->moe_input, &w->packed_moe,
                             w->route_expert, &w->routes, rows);
-    if (!xe_prefill_routed_gate_up_append(e, layer, w, rows)) {
+    if (xe_prefill_routed_gate_up_append(e, layer, w, rows)) {
+        ze_kernel_handle_t down = e->gpu.f16_routed_down;
+        xe_gpu_pointer_arg(down, 0, layer->down_exps.qs);
+        xe_gpu_pointer_arg(down, 1, layer->down_exps.d);
+        xe_gpu_pointer_arg(down, 2, w->expert_activation.hf);
+        xe_gpu_pointer_arg(down, 3, w->expert_down);
+        xe_gpu_pointer_arg(down, 4, w->routes.expert_tiles);
+        xe_gpu_pointer_arg(down, 5, w->routes.token_offset);
+        xe_ze_check("zeCommandListAppendLaunchKernelIndirect F16 routed down",
+                    zeCommandListAppendLaunchKernelIndirect(e->gpu.commands, down,
+                        &w->routes.expert_grids->down, NULL, 0, NULL));
+        e->gpu.routed_down_calls++;
+        e->gpu.f16_grouped_calls++;
+    } else {
         xe_prefill_grouped_projection_append(e, &layer->gate_up_exps,
                                               &w->packed_moe, w->expert_gate_up,
                                               &w->routes, 2 * XE_EXPERT_FFN,
@@ -2870,11 +2897,9 @@ static void __attribute__((unused)) xe_prefill_ffn_append(
         xe_prefill_expert_geglu_append(e, w->expert_gate_up,
                                         &w->expert_activation,
                                         rows * XE_EXPERTS_USED);
+        xe_prefill_grouped_projection_append(e, &layer->down_exps, &w->expert_activation,
+                                             w->expert_down, &w->routes, XE_EMBD, rows);
     }
-    xe_prefill_grouped_projection_append(e, &layer->down_exps,
-                                          &w->expert_activation,
-                                          w->expert_down, &w->routes,
-                                          XE_EMBD, rows);
     xe_prefill_route_reduce_append(e, layer, w->expert_down, w->route_weight,
                                     w->route_expert, &w->routes,
                                     w->moe_output, rows);

@@ -57,14 +57,11 @@ __kernel void xe_f16_q4_dense(__global const uchar *wq, __global const half *wd,
 
 /* Full M32 x N64 workgroups. Each subgroup keeps four M8 x N16
  * accumulators and consumes both halves of a packed Q4_0 block. */
-static inline __attribute__((always_inline)) void xe_f16_q4_m512_body(
+static inline __attribute__((always_inline)) void xe_f16_q4_tile(
         __global const uchar *wq, __global const half *wd,
         __global const half *activation, __global float *out,
-        int columns, int blocks, int half_unpack) {
-    int sg = get_sub_group_id();
+        int columns, int blocks, int row, int col, int valid, int half_unpack) {
     int lane = get_sub_group_local_id();
-    int row = get_group_id(0) * 32 + (sg / 2) * 16;
-    int col = get_group_id(1) * 64 + (sg % 2) * 32 + lane;
     float8 acc[2][2] = {{0}};
     for (int b = 0; b < blocks; ++b) {
         uchar16 packed[2];
@@ -81,7 +78,7 @@ static inline __attribute__((always_inline)) void xe_f16_q4_m512_body(
             short8 a[2];
             for (int i = 0; i < 2; ++i) {
                 for (int r = 0; r < 8; ++r) {
-                    size_t m = row + i * 8 + r;
+                    size_t m = row + min(i * 8 + r, valid - 1);
                     a[i][r] = as_short(activation[(m * blocks + b) * 32 + side * 16 + lane]);
                 }
             }
@@ -101,9 +98,11 @@ static inline __attribute__((always_inline)) void xe_f16_q4_m512_body(
             }
         }
     }
+    #pragma unroll
     for (int r = 0; r < 16; ++r)
-        for (int j = 0; j < 2; ++j)
-            out[(size_t)(row + r) * columns + col + j * 16] = acc[r / 8][j][r % 8];
+        if (r < valid)
+            for (int j = 0; j < 2; ++j)
+                out[(size_t)(row + r) * columns + col + j * 16] = acc[r / 8][j][r % 8];
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -111,7 +110,9 @@ __attribute__((reqd_work_group_size(64,1,1)))
 __kernel void xe_f16_q4_dense_m512(__global const uchar *wq, __global const half *wd,
                                   __global const half *activation, __global float *out,
                                   int rows, int columns, int blocks) {
-    xe_f16_q4_m512_body(wq, wd, activation, out, columns, blocks, 0);
+    int sg = get_sub_group_id();
+    xe_f16_q4_tile(wq, wd, activation, out, columns, blocks, get_group_id(0) * 32 + (sg / 2) * 16,
+                   get_group_id(1) * 64 + (sg % 2) * 32 + get_sub_group_local_id(), 16, 0);
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -119,7 +120,9 @@ __attribute__((reqd_work_group_size(64,1,1)))
 __kernel void xe_f16_q4_dense_m512_half(__global const uchar *wq, __global const half *wd,
                                   __global const half *activation, __global float *out,
                                   int rows, int columns, int blocks) {
-    xe_f16_q4_m512_body(wq, wd, activation, out, columns, blocks, 1);
+    int sg = get_sub_group_id();
+    xe_f16_q4_tile(wq, wd, activation, out, columns, blocks, get_group_id(0) * 32 + (sg / 2) * 16,
+                   get_group_id(1) * 64 + (sg % 2) * 32 + get_sub_group_local_id(), 16, 1);
 }
 
 /* Consume compact, already-produced route descriptors, with one WG per tile.
@@ -174,7 +177,7 @@ __kernel void xe_f16_descriptor_args(__global const int *tiles,
 /* Each descriptor covers up to 32 packed rows belonging to one expert.
  * The empty list still supplies one legal, inactive indirect workgroup. */
 __attribute__((reqd_work_group_size(1,1,1)))
-__kernel void xe_f16_gate_up_tiles(__global const int *counts, __global const int *offsets,
+__kernel void xe_f16_expert_tiles(__global const int *counts, __global const int *offsets,
                                    __global int2 *tiles, __global uint *groups) {
     int n = 0;
     for (int expert = 0; expert < 128; ++expert)
@@ -184,6 +187,42 @@ __kernel void xe_f16_gate_up_tiles(__global const int *counts, __global const in
     groups[0] = max(1, n);
     groups[1] = 704 / 64;
     groups[2] = 1;
+    groups[4] = max(1, n);
+    groups[5] = 2816 / 64;
+    groups[6] = 1;
+}
+
+/* Both routed projections consume the same list of expert-local row tiles. */
+static inline __attribute__((always_inline)) void xe_f16_down_body(
+        __global const uchar *wq, __global const half *wd,
+        __global const half *input, __global float *out,
+        __global const int2 *tiles, __global const int *offsets, int half_unpack) {
+    int2 tile = tiles[get_group_id(0)];
+    if (tile.x < 0) return;
+    int sg = get_sub_group_id();
+    int row = tile.y + (sg / 2) * 16;
+    int valid = min(16, offsets[tile.x + 1] - row);
+    if (valid <= 0) return;
+    size_t groups = (size_t)tile.x * (2816 / 8) * 22;
+    int col = get_group_id(1) * 64 + (sg % 2) * 32 + get_sub_group_local_id();
+    xe_f16_q4_tile(wq + groups * 128, wd + groups * 8, input, out,
+                   2816, 22, row, col, valid, half_unpack);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64,1,1)))
+__kernel void xe_f16_routed_down(__global const uchar *wq, __global const half *wd,
+                                 __global const half *input, __global float *out,
+                                 __global const int2 *tiles, __global const int *offsets) {
+    xe_f16_down_body(wq, wd, input, out, tiles, offsets, 0);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64,1,1)))
+__kernel void xe_f16_routed_down_half(__global const uchar *wq, __global const half *wd,
+                                      __global const half *input, __global float *out,
+                                      __global const int2 *tiles, __global const int *offsets) {
+    xe_f16_down_body(wq, wd, input, out, tiles, offsets, 1);
 }
 
 inline int8 xe_gate_up_weights(__global const uchar *q, __global const half *d,
