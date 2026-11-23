@@ -21,7 +21,7 @@ typedef struct {
 
 static test_kernel causal_kernel, visual_kernel, global_kernel;
 static test_kernel generic_kernel, input_kernel, finish_kernel;
-static test_kernel f16_dense, f16_dense_m512, f16_grouped, f16_args, f16_gate_up, f16_routed_gate_up, f16_expert_tiles, f16_down;
+static test_kernel f16_dense, f16_dense_m512, f16_dense_tail, f16_grouped, f16_args, f16_gate_up, f16_routed_gate_up, f16_expert_tiles, f16_down;
 static const xe_layer *batch_layers;
 static unsigned shared_launches, routed_launches, gate_tile_launches;
 static int batch_fused;
@@ -65,13 +65,13 @@ static void batch_launch(test_kernel *kernel, const ze_group_count_t *groups) {
         assert(kernel->arguments[15] == (uintptr_t)w->dense_input.hf);
         assert(kernel->arguments[16] == (uintptr_t)w->moe_input.hf);
         input_count++;
-    } else if (kernel == &f16_dense || kernel == &f16_dense_m512) {
+    } else if (kernel == &f16_dense || kernel == &f16_dense_m512 || kernel == &f16_dense_tail) {
         unsigned m = kernel->arguments[4], n = kernel->arguments[5];
-        int full_tile = m == 512 && n % 64 == 0;
-        assert(kernel == (full_tile ? &f16_dense_m512 : &f16_dense));
+        test_kernel *tiled = m % 32 ? &f16_dense_tail : &f16_dense_m512;
+        assert(kernel == (n % 64 ? &f16_dense : tiled));
         assert(kernel->arguments[2]);
         assert(groups->groupCountX == (m + 31) / 32);
-        assert(groups->groupCountY == (full_tile ? n / 64 : (n + 15) / 16));
+        assert(groups->groupCountY == (n % 64 ? (n + 15) / 16 : n / 64));
         f16_dense_launches++;
     } else if (kernel == &f16_gate_up) {
         const xe_layer *weights = &batch_layers[layer];
@@ -374,6 +374,7 @@ static void batch_cases(xe_engine *e, int f16) {
         e->gpu.f16_expert_tiles = (ze_kernel_handle_t)&f16_expert_tiles;
         e->gpu.f16_module = (ze_module_handle_t)(uintptr_t)1;
         e->gpu.f16_dense = (ze_kernel_handle_t)&f16_dense;
+        e->gpu.f16_dense_tail = (ze_kernel_handle_t)&f16_dense_tail;
         e->gpu.f16_dense_m512 = (ze_kernel_handle_t)&f16_dense_m512;
         e->gpu.f16_grouped = (ze_kernel_handle_t)&f16_grouped;
         e->gpu.f16_routed_down = (ze_kernel_handle_t)&f16_down;
@@ -445,7 +446,7 @@ static void batch_cases(xe_engine *e, int f16) {
         attention_count = input_count = finish_count = copy_count = 0;
         route_barriers = route_arg_launches = f16_dense_launches = f16_grouped_launches = 0;
         e->gpu.f16_dense_calls = e->gpu.f16_grouped_calls = 0;
-        e->gpu.f16_dense_m512_calls = 0;
+        e->gpu.f16_dense_m512_calls = e->gpu.f16_dense_tail_calls = 0;
         e->gpu.common_dense_calls = e->gpu.common_grouped_calls = 0;
         s.n_tokens = c % 2 ? 1023 : 0;
         int start = s.n_tokens;
@@ -469,8 +470,10 @@ static void batch_cases(xe_engine *e, int f16) {
         assert(e->gpu.shared_gate_up_calls == shared && e->gpu.routed_gate_up_calls == routed);
         assert(e->gpu.routed_down_calls == routed);
         assert(e->gpu.f16_dense_calls == (f16 ? dense_calls - 2 * shared : 0));
-        unsigned full_attention = batch_rows == 512 ? XE_LAYERS * 4 - XE_GLOBAL_LAYERS : 0;
+        unsigned full_attention = batch_rows % 32 == 0 ? XE_LAYERS * 4 - XE_GLOBAL_LAYERS : 0;
         unsigned full_ffn = (batch_rows / 512) * XE_LAYERS * (batch_fused ? 1 : 3);
+        if (batch_rows % 512 && batch_rows % 32 == 0) full_ffn += 3 * XE_LAYERS;
+        assert(e->gpu.f16_dense_tail_calls + e->gpu.f16_dense_m512_calls == e->gpu.f16_dense_calls);
         assert(e->gpu.f16_dense_m512_calls == (f16 ? full_attention + full_ffn : 0));
         assert(e->gpu.common_dense_calls == (f16 ? 0 : dense_calls));
         assert(e->gpu.f16_grouped_calls == (f16_routes ? grouped_calls - routed : 0));

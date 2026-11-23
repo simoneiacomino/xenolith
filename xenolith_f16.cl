@@ -125,6 +125,37 @@ __kernel void xe_f16_q4_dense_m512_half(__global const uchar *wq, __global const
                    get_group_id(1) * 64 + (sg % 2) * 32 + get_sub_group_local_id(), 16, 1);
 }
 
+static inline __attribute__((always_inline)) void xe_f16_dense_tail_body(
+        __global const uchar *wq, __global const half *wd,
+        __global const half *activation, __global float *out,
+        int rows, int columns, int blocks, int half_unpack) {
+    int sg = get_sub_group_id();
+    int row = get_group_id(0) * 32 + (sg / 2) * 16;
+    int col = get_group_id(1) * 64 + (sg % 2) * 32 + get_sub_group_local_id();
+    int remaining = rows - row;
+    if (remaining <= 0) return;
+    if (remaining >= 16)
+        xe_f16_q4_tile(wq, wd, activation, out, columns, blocks, row, col, 16, half_unpack);
+    else
+        xe_f16_q4_tile(wq, wd, activation, out, columns, blocks, row, col, remaining, half_unpack);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64,1,1)))
+__kernel void xe_f16_q4_dense_tail(__global const uchar *wq, __global const half *wd,
+                                  __global const half *activation, __global float *out,
+                                  int rows, int columns, int blocks) {
+    xe_f16_dense_tail_body(wq, wd, activation, out, rows, columns, blocks, 0);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64,1,1)))
+__kernel void xe_f16_q4_dense_tail_half(__global const uchar *wq, __global const half *wd,
+                                  __global const half *activation, __global float *out,
+                                  int rows, int columns, int blocks) {
+    xe_f16_dense_tail_body(wq, wd, activation, out, rows, columns, blocks, 1);
+}
+
 /* Consume compact, already-produced route descriptors, with one WG per tile.
  * M16/M8 descriptors mask their tile end in addition to the expert tail. */
 __attribute__((intel_reqd_sub_group_size(16)))
