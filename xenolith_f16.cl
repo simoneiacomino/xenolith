@@ -453,3 +453,71 @@ __kernel void xe_f16_routed_gate_up_half(__global const uchar *gate_q, __global 
     xe_f16_routed_gate_up_body(gate_q, gate_d, up_q, up_d, input, output, tiles, offsets,
                                columns, expert_stride, 1);
 }
+
+/* Four SG16s produce different rows of the same 32 output columns.
+ * Each subgroup unpacks one K32 block for all four consumers. */
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64,1,1)))
+__kernel void xe_f16_q4_dense_slm_half(__global const uchar *wq, __global const half *wd,
+                                      __global const half *activation, __global float *out,
+                                      int rows, int columns, int blocks) {
+    __local int panel[4][2][2][8][16];
+    int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+    int first_row = get_group_id(0) * 64;
+    int col = get_group_id(1) * 32 + lane;
+    int row = first_row + sg * 16;
+    /* Only complete workgroups amortize the panel across all four row bands. */
+    if (rows - first_row < 64) {
+        int valid = min(16, rows - row);
+        if (valid > 0)
+            xe_f16_q4_tile(wq, wd, activation, out, columns, blocks, row, col, valid, 1);
+        return;
+    }
+    float8 acc[2][2] = {{0}};
+    for (int first = 0; first < blocks; first += 4) {
+        int count = min(4, blocks - first);
+        if (sg < count) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int n = col + j * 16;
+                size_t group = (size_t)(n / 8) * blocks + first + sg;
+                xe_gate_up_q4_block weight = {xe_gate_up_bytes(wq, group, n), wd[group * 8 + (n & 7)]};
+                #pragma unroll
+                for (int side = 0; side < 2; ++side) {
+                    int8 fragment = xe_gate_up_unpack_half(weight, side);
+                    #pragma unroll
+                    for (int p = 0; p < 8; ++p)
+                        panel[sg][side][j][p][lane] = fragment[p];
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int t = 0; t < count; ++t) {
+            #pragma unroll
+            for (int side = 0; side < 2; ++side) {
+                short8 a[2];
+                #pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    for (int r = 0; r < 8; ++r) {
+                        size_t m = row + i * 8 + r;
+                        a[i][r] = as_short(activation[(m * blocks + first + t) * 32 + side * 16 + lane]);
+                    }
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    int8 w;
+                    #pragma unroll
+                    for (int p = 0; p < 8; ++p)
+                        w[p] = panel[t][side][j][p][lane];
+                    for (int i = 0; i < 2; ++i)
+                        acc[i][j] = intel_sub_group_f16_f16_matrix_mad_k16(a[i], w, acc[i][j]);
+                }
+            }
+        }
+        if (first + 4 < blocks)
+            barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    #pragma unroll
+    for (int r = 0; r < 16; ++r)
+        for (int j = 0; j < 2; ++j)
+            out[(size_t)(row + r) * columns + col + j * 16] = acc[r / 8][j][r % 8];
+}

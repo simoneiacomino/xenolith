@@ -219,9 +219,11 @@ typedef struct {
     ze_module_handle_t module;
     ze_module_handle_t f16_module;
     ze_kernel_handle_t f16_dense, f16_dense_m512, f16_dense_tail, f16_grouped, f16_args;
+    ze_kernel_handle_t f16_dense_slm;
     ze_kernel_handle_t f16_gate_up, f16_routed_gate_up, f16_expert_tiles, f16_routed_down;
     uint64_t shared_gate_up_calls, routed_gate_up_calls, routed_down_calls;
     uint64_t f16_dense_calls, f16_dense_m512_calls, f16_dense_tail_calls, common_dense_calls;
+    uint64_t f16_dense_slm_calls;
     uint64_t f16_grouped_calls, common_grouped_calls;
     xe_three_stage three_stage;
     ze_kernel_handle_t prefill_rms_scale;
@@ -850,6 +852,8 @@ static void xe_gpu_init_f16(xe_engine *e, const char *reason, ze_device_fp_flags
         const char *down_kernel = native_unpack ? "xe_f16_routed_down_half" : "xe_f16_routed_down";
         gpu->f16_routed_down = xe_gpu_load_xmx_kernel(gpu->f16_module, down_kernel, 64);
         fprintf(stderr, "XE_QUALITY_DISPATCH routed_down_kernel=%s\n", down_kernel);
+        if (native_unpack)
+            gpu->f16_dense_slm = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_q4_dense_slm_half", 64);
     }
     fprintf(stderr, "XE_QUALITY_DISPATCH projections=%s reason=%s\n",
             reason ? "common" : "f16-all", reason ? reason : "supported");
@@ -1153,11 +1157,14 @@ static void xe_gpu_destroy(xe_engine *e) {
     if (e->gpu.f16_dense_tail)
         fprintf(stderr, "XE_QUALITY_DISPATCH dense_tail calls=%llu\n",
                 (unsigned long long)e->gpu.f16_dense_tail_calls);
+    if (e->gpu.f16_dense_slm)
+        fprintf(stderr, "XE_QUALITY_DISPATCH dense_slm calls=%llu\n",
+                (unsigned long long)e->gpu.f16_dense_slm_calls);
     if (e->gpu.f16_routed_down)
         fprintf(stderr, "XE_QUALITY_DISPATCH routed_down calls=%llu\n",
                 (unsigned long long)e->gpu.routed_down_calls);
     const ze_kernel_handle_t f16_kernels[] = {
-        e->gpu.f16_dense, e->gpu.f16_dense_m512, e->gpu.f16_dense_tail, e->gpu.f16_grouped, e->gpu.f16_args,
+        e->gpu.f16_dense, e->gpu.f16_dense_m512, e->gpu.f16_dense_tail, e->gpu.f16_dense_slm, e->gpu.f16_grouped, e->gpu.f16_args,
         e->gpu.f16_gate_up, e->gpu.f16_routed_gate_up, e->gpu.f16_expert_tiles, e->gpu.f16_routed_down
     };
     xe_gpu_destroy_module(e->gpu.f16_module, f16_kernels, sizeof f16_kernels / sizeof *f16_kernels);
@@ -1365,6 +1372,12 @@ static void __attribute__((unused)) xe_prefill_projection_append(xe_engine *e, c
         ze_kernel_handle_t tiled = rows % 32 ? e->gpu.f16_dense_tail : e->gpu.f16_dense_m512;
         if (columns % 64) tiled = NULL;
         ze_kernel_handle_t kernel = tiled ? tiled : e->gpu.f16_dense;
+        ze_group_count_t groups = {(uint32_t)(rows + 31) / 32,
+                                   tiled ? (uint32_t)columns / 64 : (uint32_t)(columns + 15) / 16, 1};
+        if (e->gpu.f16_dense_slm && rows >= 64 && columns % 32 == 0) {
+            kernel = e->gpu.f16_dense_slm;
+            groups = (ze_group_count_t){((uint32_t)rows + 63) / 64, (uint32_t)columns / 32, 1};
+        }
         xe_gpu_pointer_arg(kernel, 0, weight->qs);
         xe_gpu_pointer_arg(kernel, 1, weight->d);
         xe_gpu_pointer_arg(kernel, 2, input->hf);
@@ -1372,14 +1385,13 @@ static void __attribute__((unused)) xe_prefill_projection_append(xe_engine *e, c
         xe_gpu_int_arg(kernel, 4, rows);
         xe_gpu_int_arg(kernel, 5, columns);
         xe_gpu_int_arg(kernel, 6, weight->blocks);
-        ze_group_count_t groups = {(uint32_t)(rows + 31) / 32,
-                                   tiled ? (uint32_t)columns / 64 : (uint32_t)(columns + 15) / 16, 1};
         xe_ze_check("zeCommandListAppendLaunchKernel F16 dense projection",
                     zeCommandListAppendLaunchKernel(e->gpu.commands, kernel,
                                                     &groups, NULL, 0, NULL));
         e->gpu.f16_dense_calls++;
         e->gpu.f16_dense_m512_calls += kernel == e->gpu.f16_dense_m512;
         e->gpu.f16_dense_tail_calls += kernel == e->gpu.f16_dense_tail;
+        e->gpu.f16_dense_slm_calls += kernel == e->gpu.f16_dense_slm;
         return;
     }
 

@@ -20,6 +20,8 @@ typedef struct {
 } test_kernel;
 
 static test_kernel causal_kernel, visual_kernel, global_kernel;
+static test_kernel f16_dense_slm;
+static int batch_slm;
 static test_kernel generic_kernel, input_kernel, finish_kernel;
 static test_kernel f16_dense, f16_dense_m512, f16_dense_tail, f16_grouped, f16_args, f16_gate_up, f16_routed_gate_up, f16_expert_tiles, f16_down;
 static const xe_layer *batch_layers;
@@ -65,13 +67,18 @@ static void batch_launch(test_kernel *kernel, const ze_group_count_t *groups) {
         assert(kernel->arguments[15] == (uintptr_t)w->dense_input.hf);
         assert(kernel->arguments[16] == (uintptr_t)w->moe_input.hf);
         input_count++;
-    } else if (kernel == &f16_dense || kernel == &f16_dense_m512 || kernel == &f16_dense_tail) {
+    } else if (kernel == &f16_dense || kernel == &f16_dense_m512 || kernel == &f16_dense_tail || kernel == &f16_dense_slm) {
         unsigned m = kernel->arguments[4], n = kernel->arguments[5];
         test_kernel *tiled = m % 32 ? &f16_dense_tail : &f16_dense_m512;
-        assert(kernel == (n % 64 ? &f16_dense : tiled));
         assert(kernel->arguments[2]);
-        assert(groups->groupCountX == (m + 31) / 32);
-        assert(groups->groupCountY == (n % 64 ? (n + 15) / 16 : n / 64));
+        if (batch_slm && m >= 64 && n % 32 == 0) {
+            assert(kernel == &f16_dense_slm);
+            assert(groups->groupCountX == (m + 63) / 64 && groups->groupCountY == n / 32);
+        } else {
+            assert(kernel == (n % 64 ? &f16_dense : tiled));
+            assert(groups->groupCountX == (m + 31) / 32);
+            assert(groups->groupCountY == (n % 64 ? (n + 15) / 16 : n / 64));
+        }
         f16_dense_launches++;
     } else if (kernel == &f16_gate_up) {
         const xe_layer *weights = &batch_layers[layer];
@@ -345,7 +352,9 @@ static void layout_case(int rows, size_t expected_bytes) {
     free(memory);
 }
 
-static void batch_cases(xe_engine *e, int f16) {
+static void batch_cases(xe_engine *e, int f16, int slm) {
+    batch_slm = slm;
+    e->gpu.f16_dense_slm = slm ? (ze_kernel_handle_t)&f16_dense_slm : NULL;
     /* These handles record launch arguments; no kernel numerics run here. */
     ze_kernel_handle_t *generic[] = {
         &e->gpu.prefill_rms_scale, &e->gpu.prefill_norm_q8,
@@ -431,7 +440,7 @@ static void batch_cases(xe_engine *e, int f16) {
     const struct { int rows, forced_tile, disable_fusion; } cases[] = {
         {511,0,0}, {512,0,0}, {513,0,0}, {1024,0,0}, {1120,0,0},
         {1,0,0}, {31,0,0}, {32,0,0}, {96,0,0}, {97,0,0}, {513,0,1},
-        {512,32,0}, {97,16,0}
+        {512,32,0}, {97,16,0}, {16,0,0}, {17,0,0}, {63,0,0}, {64,0,0}, {65,0,0}
     };
     for (size_t c = 0; c < sizeof cases / sizeof *cases; c++) {
         batch_rows = cases[c].rows;
@@ -447,6 +456,7 @@ static void batch_cases(xe_engine *e, int f16) {
         route_barriers = route_arg_launches = f16_dense_launches = f16_grouped_launches = 0;
         e->gpu.f16_dense_calls = e->gpu.f16_grouped_calls = 0;
         e->gpu.f16_dense_m512_calls = e->gpu.f16_dense_tail_calls = 0;
+        e->gpu.f16_dense_slm_calls = 0;
         e->gpu.common_dense_calls = e->gpu.common_grouped_calls = 0;
         s.n_tokens = c % 2 ? 1023 : 0;
         int start = s.n_tokens;
@@ -473,7 +483,12 @@ static void batch_cases(xe_engine *e, int f16) {
         unsigned full_attention = batch_rows % 32 == 0 ? XE_LAYERS * 4 - XE_GLOBAL_LAYERS : 0;
         unsigned full_ffn = (batch_rows / 512) * XE_LAYERS * (batch_fused ? 1 : 3);
         if (batch_rows % 512 && batch_rows % 32 == 0) full_ffn += 3 * XE_LAYERS;
-        assert(e->gpu.f16_dense_tail_calls + e->gpu.f16_dense_m512_calls == e->gpu.f16_dense_calls);
+        assert(e->gpu.f16_dense_slm_calls + e->gpu.f16_dense_tail_calls +
+               e->gpu.f16_dense_m512_calls == e->gpu.f16_dense_calls);
+        if (slm) {
+            full_attention = batch_rows < 64 ? full_attention : 0;
+            full_ffn = batch_rows % 512 == 32 ? 3 * XE_LAYERS : 0;
+        }
         assert(e->gpu.f16_dense_m512_calls == (f16 ? full_attention + full_ffn : 0));
         assert(e->gpu.common_dense_calls == (f16 ? 0 : dense_calls));
         assert(e->gpu.f16_grouped_calls == (f16_routes ? grouped_calls - routed : 0));
@@ -650,8 +665,9 @@ int main(void) {
     layout_case(513, 222837504);
     layout_case(1024, 320738880);
     layout_case(1120, 339131328);
-    batch_cases(&e, 0);
-    batch_cases(&e, 1);
+    batch_cases(&e, 0, 0);
+    batch_cases(&e, 1, 0);
+    batch_cases(&e, 1, 1);
     puts("Prefill workspace layout and partial batches: PASS");
     three_stage_cases(&e);
     puts("Three-stage prefill guards, capacity stride and launch sequence: PASS");
