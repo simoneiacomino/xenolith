@@ -77,6 +77,7 @@ ze_result_t ZE_APICALL test_zeMemFree(ze_context_handle_t context, void *p) {
 }
 
 static ze_device_module_flags_t module_flags = ZE_DEVICE_MODULE_FLAG_FP16;
+static int expect_block_read;
 static uint32_t dpas_flags, block_flags, subgroup = 16, group_size = 256;
 static unsigned module_loads, kernel_loads, modules_destroyed, kernels_destroyed;
 static ze_result_t module_result;
@@ -134,7 +135,9 @@ ze_result_t ZE_APICALL test_zeModuleCreate(
         ze_module_build_log_handle_t *log) {
     assert(context && device && desc->format == ZE_MODULE_FORMAT_IL_SPIRV && log);
     if (module_loads == 0) {
-        assert(desc->pInputModule == _binary_xenolith_f16_spv_start && !*desc->pBuildFlags);
+        assert(desc->pInputModule == (expect_block_read ? _binary_xenolith_f16_2d_spv_start :
+                                                          _binary_xenolith_f16_spv_start));
+        assert(!*desc->pBuildFlags);
     } else {
         assert(module_loads == 1 && desc->pInputModule == _binary_xenolith_attention_spv_start);
         assert(!strcmp(desc->pBuildFlags, xe_three_stage_build_flags));
@@ -293,7 +296,7 @@ static void prefill_capabilities(ze_driver_handle_t driver) {
     ze_device_fp_flags_t fp16_flags;
     const char *reason = xe_gpu_f16_unavailable(&e.gpu, &available, &compute, &fp16_flags);
     assert(!strcmp(reason, "dpas"));  // FP16 alone on Xe-LP.
-    xe_gpu_init_f16(&e, reason, fp16_flags);
+    xe_gpu_init_f16(&e, reason, fp16_flags, 0);
     assert(!e.gpu.f16_module && !module_loads);
     dpas_flags = XE_INTEL_DP_FLAG_DPAS;
     assert(!strcmp(xe_gpu_f16_unavailable(&e.gpu, &(xe_gpu_extensions){0}, &compute, &fp16_flags), "dpas"));
@@ -327,45 +330,54 @@ static void prefill_capabilities(ze_driver_handle_t driver) {
     assert(pid >= 0);
     if (!pid) {
         module_result = ZE_RESULT_ERROR_MODULE_BUILD_FAILURE;
-        xe_gpu_init_f16(&e, reason, fp16_flags);
+        xe_gpu_init_f16(&e, reason, fp16_flags, 0);
         _exit(0);
     }
     int status;
     assert(waitpid(pid, &status, 0) == pid);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 1);
-    xe_gpu_init_f16(&e, reason, fp16_flags);
+    pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        expect_block_read = 1;
+        xe_gpu_init_f16(&e, reason, fp16_flags, XE_INTEL_BLOCK_LOAD);
+        assert(e.gpu.f16_dense_slm && e.gpu.f16_dense_block_read && e.gpu.f16_spv == _binary_xenolith_f16_2d_spv_start);
+        _exit(0);
+    }
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    xe_gpu_init_f16(&e, reason, fp16_flags, 0);
     assert(e.gpu.f16_module && e.gpu.f16_dense && e.gpu.f16_grouped && e.gpu.f16_args);
     assert(e.gpu.f16_gate_up && e.gpu.f16_routed_gate_up && e.gpu.f16_expert_tiles && e.gpu.f16_routed_down);
     assert(e.gpu.f16_dense_m512 && e.gpu.f16_dense_tail && e.gpu.f16_dense_slm);
-    assert(module_loads == 1 && kernel_loads == 10);
+    assert(module_loads == 1 && kernel_loads == 10 && !e.gpu.f16_dense_block_read);
     assert(!xe_f16_native_unpack(fp16_flags & ~ZE_DEVICE_FP_FLAG_DENORM));
     assert(!xe_f16_native_unpack(fp16_flags & ~ZE_DEVICE_FP_FLAG_INF_NAN));
     assert(!xe_f16_native_unpack(fp16_flags & ~ZE_DEVICE_FP_FLAG_ROUND_TO_NEAREST));
 
     e.context = 8192;
-    xe_three_stage_init(&e, &available, &compute, NULL);
+    xe_three_stage_init(&e, xe_gpu_block_array_flags(&e.gpu, &available), &compute, NULL);
     assert(!e.gpu.three_stage.module && module_loads == 1);
     group_size = 256;
     assert(!xe_gpu_f16_unavailable(&e.gpu, &available, &compute, &fp16_flags));
-    xe_three_stage_init(&e, &available, &compute, NULL);
+    xe_three_stage_init(&e, xe_gpu_block_array_flags(&e.gpu, &available), &compute, NULL);
     assert(!e.gpu.three_stage.module && module_loads == 1);
     extension(1, XE_INTEL_BLOCK_ARRAY_EXTENSION);
     extension_count = 2;
     xe_gpu_read_extensions(&e.gpu, &available);
     assert(available.block_array);
     block_flags = XE_INTEL_BLOCK_LOAD;
-    xe_three_stage_init(&e, &available, &compute, NULL);
+    xe_three_stage_init(&e, xe_gpu_block_array_flags(&e.gpu, &available), &compute, NULL);
     assert(!e.gpu.three_stage.module && module_loads == 1);
     block_flags |= XE_INTEL_BLOCK_STORE;
     e.context = 4095;
-    xe_three_stage_init(&e, &available, &compute, NULL);
+    xe_three_stage_init(&e, xe_gpu_block_array_flags(&e.gpu, &available), &compute, NULL);
     assert(!e.gpu.three_stage.module && module_loads == 1);
     e.context = 8192;
-    xe_three_stage_init(&e, &available, &compute, NULL);
+    xe_three_stage_init(&e, xe_gpu_block_array_flags(&e.gpu, &available), &compute, NULL);
     assert(!e.gpu.three_stage.module && module_loads == 1);
     unsigned before = calls, before_free = frees;
     e.gpu.max_mem_alloc_size = limit = 256u * 1024 * 1024;
-    xe_three_stage_init(&e, &available, &compute, NULL);
+    xe_three_stage_init(&e, xe_gpu_block_array_flags(&e.gpu, &available), &compute, NULL);
     assert(e.gpu.three_stage.module && module_loads == 2 && kernel_loads == 13);
     assert(calls == before + 2 && allocated_size == limit);
     assert(e.gpu.three_stage.scratch_bytes == limit);

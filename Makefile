@@ -18,7 +18,7 @@ bindir ?= $(PREFIX)/bin
 INSTALL ?= install
 
 OCLOC_DEVICE?=xe-lp
-GPU_SPV=xenolith_gpu.spv xenolith_f16.spv xenolith_attention.spv
+GPU_SPV=xenolith_gpu.spv xenolith_f16.spv xenolith_f16_2d.spv xenolith_attention.spv
 GPU_OBJ=xenolith_gpu_spv.o
 VISION_OBJS=vision.o vision_encoder.o
 CPU_OBJS=cpu_policy.o cpu_topology.o
@@ -81,9 +81,10 @@ xenolith_gpu.spv: xenolith.cl vision.cl Makefile
 
 # DG2 supplies the FP16 matrix builtins for offline SPIR-V emission.
 # The runtime compiles this IL for the selected device.
-xenolith_f16.spv: xenolith_f16.cl Makefile
+xenolith_f16_2d.spv: F16_OPTIONS=-DXE_F16_BLOCK_READ_2D
+xenolith_f16.spv xenolith_f16_2d.spv: xenolith_f16.cl Makefile
 	ocloc compile -file $< -device dg2 -spv_only -output $(@:.spv=) \
-		-output_no_suffix -out_dir . -options '-cl-std=CL3.0' -q
+		-output_no_suffix -out_dir . -options '-cl-std=CL3.0 $(F16_OPTIONS)' -q
 
 # PVC is an offline baseline with 2D block I/O and FP16 matrix support.
 xenolith_attention.spv: xenolith_attention.cl Makefile

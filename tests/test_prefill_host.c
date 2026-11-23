@@ -668,6 +668,13 @@ int main(void) {
     batch_cases(&e, 0, 0);
     batch_cases(&e, 1, 0);
     batch_cases(&e, 1, 1);
+    e.gpu.f16_dense_block_read = 1;
+    batch_cases(&e, 1, 1);
+    _Alignas(64) uint16_t activation[32];
+    assert(xe_f16_block_read_surface(activation, 1 << 24, 1 << 18));
+    assert(!xe_f16_block_read_surface(activation + 1, 64, 1));
+    assert(!xe_f16_block_read_surface(activation, (1 << 24) + 1, 1));
+    assert(!xe_f16_block_read_surface(activation, 64, (1 << 18) + 1));
     puts("Prefill workspace layout and partial batches: PASS");
     three_stage_cases(&e);
     puts("Three-stage prefill guards, capacity stride and launch sequence: PASS");
