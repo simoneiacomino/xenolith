@@ -843,7 +843,9 @@ static void xe_gpu_init_f16(xe_engine *e, const char *reason, ze_device_fp_flags
         gpu->f16_grouped = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_q4_descriptors", 64);
         gpu->f16_args = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_descriptor_args", 64);
         gpu->f16_gate_up = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_gate_up", 64);
-        gpu->f16_routed_gate_up = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_routed_gate_up", 64);
+        const char *routed_kernel = native_unpack ? "xe_f16_routed_gate_up_half" : "xe_f16_routed_gate_up";
+        gpu->f16_routed_gate_up = xe_gpu_load_xmx_kernel(gpu->f16_module, routed_kernel, 64);
+        fprintf(stderr, "XE_QUALITY_DISPATCH routed_gate_up_kernel=%s\n", routed_kernel);
         gpu->f16_expert_tiles = xe_gpu_load_kernel(gpu->f16_module, "xe_f16_expert_tiles", 1);
         const char *down_kernel = native_unpack ? "xe_f16_routed_down_half" : "xe_f16_routed_down";
         gpu->f16_routed_down = xe_gpu_load_xmx_kernel(gpu->f16_module, down_kernel, 64);

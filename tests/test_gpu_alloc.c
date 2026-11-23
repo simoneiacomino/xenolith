@@ -148,7 +148,7 @@ ze_result_t ZE_APICALL test_zeKernelCreate(
         ze_module_handle_t module, const ze_kernel_desc_t *desc, ze_kernel_handle_t *out) {
     const char *names[] = {
         "xe_f16_q4_dense", "xe_f16_q4_dense_m512_half", "xe_f16_q4_dense_tail_half", "xe_f16_q4_descriptors", "xe_f16_descriptor_args",
-        "xe_f16_gate_up", "xe_f16_routed_gate_up", "xe_f16_expert_tiles", "xe_f16_routed_down_half", "qk", "softmax", "pv"
+        "xe_f16_gate_up", "xe_f16_routed_gate_up_half", "xe_f16_expert_tiles", "xe_f16_routed_down_half", "qk", "softmax", "pv"
     };
     assert(module && kernel_loads < sizeof names / sizeof *names && !strcmp(desc->pKernelName, names[kernel_loads]));
     *out = (ze_kernel_handle_t)(uintptr_t)++kernel_loads;
