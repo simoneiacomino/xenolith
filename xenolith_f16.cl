@@ -256,18 +256,35 @@ __kernel void xe_f16_routed_down_half(__global const uchar *wq, __global const h
     xe_f16_down_body(wq, wd, input, out, tiles, offsets, 1);
 }
 
-inline int8 xe_gate_up_weights(__global const uchar *q, __global const half *d,
-                               int col, int block, int side, int half_unpack) {
-    size_t group = (size_t)(col >> 3) * 88 + block;
+typedef struct {
+    uchar16 bytes;
+    half scale;
+} xe_gate_up_q4_block;
+
+inline uchar16 xe_gate_up_bytes(__global const uchar *q, size_t group, int col) {
     uint4 packed;
     for (int i = 0; i < 4; ++i)
         packed[i] = *(__global const uint *)(q + group * 128 + i * 32 + (col & 7) * 4);
-    uchar16 bytes = as_uchar16(packed);
+    return as_uchar16(packed);
+}
+
+inline xe_gate_up_q4_block xe_gate_up_load(__global const uchar *q, __global const half *d,
+                                           int col, int block) {
+    size_t group = (size_t)(col >> 3) * 88 + block;
+    return (xe_gate_up_q4_block){ xe_gate_up_bytes(q, group, col), d[group * 8 + (col & 7)] };
+}
+
+inline int8 xe_gate_up_unpack_half(xe_gate_up_q4_block block, int side) {
+    uchar16 nibble = side ? block.bytes >> 4 : block.bytes & (uchar16)15;
+    half16 integer = as_half16((ushort16)0x6400 | convert_ushort16(nibble)) - (half)1032;
+    return as_int8(integer * block.scale);
+}
+
+inline int8 xe_gate_up_weights(__global const uchar *q, __global const half *d,
+                               int col, int block, int side) {
+    size_t group = (size_t)(col >> 3) * 88 + block;
+    uchar16 bytes = xe_gate_up_bytes(q, group, col);
     uchar16 nibble = side ? bytes >> 4 : bytes & (uchar16)15;
-    if (half_unpack) {
-        half16 integer = as_half16((ushort16)0x6400 | convert_ushort16(nibble)) - (half)1032;
-        return as_int8(integer * d[group * 8 + (col & 7)]);
-    }
     int16 values = convert_int16(nibble) - 8;
     float scale = d[group * 8 + (col & 7)];
     return as_int8(convert_half16_rte(convert_float16(values) * scale));
@@ -325,8 +342,8 @@ __kernel void xe_f16_gate_up(__global const uchar *gate_q, __global const half *
                     x[r][i] = m < limit ? as_short(input[(size_t)m*2816 + b*32 + side*16 + lane]) : 0;
                 }
             for (int j = 0; j < 2; ++j) {
-                int8 wg = xe_gate_up_weights(gate_q, gate_d, column + j*16, b, side, 0);
-                int8 wu = xe_gate_up_weights(up_q, up_d, column + j*16, b, side, 0);
+                int8 wg = xe_gate_up_weights(gate_q, gate_d, column + j*16, b, side);
+                int8 wu = xe_gate_up_weights(up_q, up_d, column + j*16, b, side);
                 for (int r = 0; r < 2; ++r) {
                     gate[r][j] = intel_sub_group_f16_f16_matrix_mad_k16(x[r], wg, gate[r][j]);
                     up[r][j] = intel_sub_group_f16_f16_matrix_mad_k16(x[r], wu, up[r][j]);
@@ -353,6 +370,13 @@ static inline __attribute__((always_inline)) void xe_f16_gate_up_tile(
             up[r][j] = (float8)0;
         }
     for (int b = 0; b < 88; ++b) {
+        xe_gate_up_q4_block packed_gate[2], packed_up[2];
+        if (half_unpack) {
+            for (int j = 0; j < 2; ++j) {
+                packed_gate[j] = xe_gate_up_load(gate_q, gate_d, column + j*16, b);
+                packed_up[j] = xe_gate_up_load(up_q, up_d, column + j*16, b);
+            }
+        }
         #pragma unroll
         for (int side = 0; side < 2; ++side) {
             short8 x[2];
@@ -362,8 +386,10 @@ static inline __attribute__((always_inline)) void xe_f16_gate_up_tile(
                     x[r][i] = m < limit ? as_short(input[(size_t)m*2816 + b*32 + side*16 + lane]) : 0;
                 }
             for (int j = 0; j < 2; ++j) {
-                int8 wg = xe_gate_up_weights(gate_q, gate_d, column + j*16, b, side, half_unpack);
-                int8 wu = xe_gate_up_weights(up_q, up_d, column + j*16, b, side, half_unpack);
+                int8 wg = half_unpack ? xe_gate_up_unpack_half(packed_gate[j], side)
+                                      : xe_gate_up_weights(gate_q, gate_d, column + j*16, b, side);
+                int8 wu = half_unpack ? xe_gate_up_unpack_half(packed_up[j], side)
+                                      : xe_gate_up_weights(up_q, up_d, column + j*16, b, side);
                 for (int r = 0; r < row_blocks; ++r) {
                     gate[r][j] = intel_sub_group_f16_f16_matrix_mad_k16(x[r], wg, gate[r][j]);
                     up[r][j] = intel_sub_group_f16_f16_matrix_mad_k16(x[r], wu, up[r][j]);
