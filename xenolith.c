@@ -219,7 +219,7 @@ typedef struct {
     ze_module_handle_t module;
     ze_module_handle_t f16_module;
     ze_kernel_handle_t f16_dense, f16_dense_m512, f16_grouped, f16_args;
-    ze_kernel_handle_t f16_gate_up, f16_expert_tiles, f16_routed_down;
+    ze_kernel_handle_t f16_gate_up, f16_routed_gate_up, f16_expert_tiles, f16_routed_down;
     uint64_t shared_gate_up_calls, routed_gate_up_calls, routed_down_calls;
     uint64_t f16_dense_calls, f16_dense_m512_calls, common_dense_calls;
     uint64_t f16_grouped_calls, common_grouped_calls;
@@ -841,6 +841,7 @@ static void xe_gpu_init_f16(xe_engine *e, const char *reason, ze_device_fp_flags
         gpu->f16_grouped = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_q4_descriptors", 64);
         gpu->f16_args = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_descriptor_args", 64);
         gpu->f16_gate_up = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_gate_up", 64);
+        gpu->f16_routed_gate_up = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_routed_gate_up", 64);
         gpu->f16_expert_tiles = xe_gpu_load_kernel(gpu->f16_module, "xe_f16_expert_tiles", 1);
         const char *down_kernel = native_unpack ? "xe_f16_routed_down_half" : "xe_f16_routed_down";
         gpu->f16_routed_down = xe_gpu_load_xmx_kernel(gpu->f16_module, down_kernel, 64);
@@ -1150,7 +1151,7 @@ static void xe_gpu_destroy(xe_engine *e) {
                 (unsigned long long)e->gpu.routed_down_calls);
     const ze_kernel_handle_t f16_kernels[] = {
         e->gpu.f16_dense, e->gpu.f16_dense_m512, e->gpu.f16_grouped, e->gpu.f16_args,
-        e->gpu.f16_gate_up, e->gpu.f16_expert_tiles, e->gpu.f16_routed_down
+        e->gpu.f16_gate_up, e->gpu.f16_routed_gate_up, e->gpu.f16_expert_tiles, e->gpu.f16_routed_down
     };
     xe_gpu_destroy_module(e->gpu.f16_module, f16_kernels, sizeof f16_kernels / sizeof *f16_kernels);
     xe_three_stage_destroy(e);
@@ -2815,7 +2816,7 @@ static int xe_prefill_shared_gate_up_append(xe_engine *e, const xe_layer *layer,
 static int xe_prefill_routed_gate_up_append(xe_engine *e, const xe_layer *layer,
                                             xe_prefill_workspace *w, int rows) {
     const xe_prefill_routes *route = &w->routes;
-    ze_kernel_handle_t kernel = e->gpu.f16_gate_up;
+    ze_kernel_handle_t kernel = e->gpu.f16_routed_gate_up;
     ze_kernel_handle_t descriptors = e->gpu.f16_expert_tiles;
     if (!kernel || !descriptors || !e->gpu.f16_grouped ||
         !w->packed_moe.hf || !w->expert_activation.hf ||

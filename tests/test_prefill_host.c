@@ -21,7 +21,7 @@ typedef struct {
 
 static test_kernel causal_kernel, visual_kernel, global_kernel;
 static test_kernel generic_kernel, input_kernel, finish_kernel;
-static test_kernel f16_dense, f16_dense_m512, f16_grouped, f16_args, f16_gate_up, f16_expert_tiles, f16_down;
+static test_kernel f16_dense, f16_dense_m512, f16_grouped, f16_args, f16_gate_up, f16_routed_gate_up, f16_expert_tiles, f16_down;
 static const xe_layer *batch_layers;
 static unsigned shared_launches, routed_launches, gate_tile_launches;
 static int batch_fused;
@@ -169,9 +169,9 @@ ze_result_t ZE_APICALL test_zeCommandListAppendLaunchKernelIndirect(
     assert(commands && !event && !wait_count && !waits);
     assert(route_barriers == route_arg_launches * 2 + gate_tile_launches);
     xe_prefill_workspace *w = active_workspace;
-    if (kernel == (ze_kernel_handle_t)&f16_gate_up) {
+    if (kernel == (ze_kernel_handle_t)&f16_routed_gate_up) {
         const xe_q4 *weight = &batch_layers[finish_count / ((batch_rows + 511) / 512)].gate_up_exps;
-        const uint64_t *args = f16_gate_up.arguments;
+        const uint64_t *args = f16_routed_gate_up.arguments;
         assert(gate_tile_launches == routed_launches + 1);
         assert(groups == &w->routes.expert_grids->gate_up);
         assert(args[0] == (uintptr_t)weight->qs && args[1] == (uintptr_t)weight->d);
@@ -437,6 +437,7 @@ static void batch_cases(xe_engine *e, int f16) {
         xe_test_prefill_tile_rows = cases[c].forced_tile;
         batch_fused = f16 && !cases[c].disable_fusion;
         e->gpu.f16_gate_up = batch_fused ? (ze_kernel_handle_t)&f16_gate_up : NULL;
+        e->gpu.f16_routed_gate_up = batch_fused ? (ze_kernel_handle_t)&f16_routed_gate_up : NULL;
         e->gpu.routed_down_calls = 0;
         shared_launches = routed_launches = gate_tile_launches = 0;
         e->gpu.shared_gate_up_calls = e->gpu.routed_gate_up_calls = 0;

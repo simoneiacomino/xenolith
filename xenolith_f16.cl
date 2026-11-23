@@ -304,3 +304,70 @@ __kernel void xe_f16_gate_up(__global const uchar *gate_q, __global const half *
             output[dest] = xe_gate_up_activation(gate[r/8][j][r%8], up[r/8][j][r%8]);
         }
 }
+
+static inline __attribute__((always_inline)) void xe_f16_gate_up_tile(
+        __global const uchar *gate_q, __global const half *gate_d,
+        __global const uchar *up_q, __global const half *up_d,
+        __global const half *input, __global half *output,
+        int row, int limit, int column, int columns, int lane, int row_blocks) {
+    float8 gate[2][2], up[2][2];
+    for (int r = 0; r < row_blocks; ++r)
+        for (int j = 0; j < 2; ++j) {
+            gate[r][j] = (float8)0;
+            up[r][j] = (float8)0;
+        }
+    for (int b = 0; b < 88; ++b) {
+        #pragma unroll
+        for (int side = 0; side < 2; ++side) {
+            short8 x[2];
+            for (int r = 0; r < row_blocks; ++r)
+                for (int i = 0; i < 8; ++i) {
+                    int m = row + r*8 + i;
+                    x[r][i] = m < limit ? as_short(input[(size_t)m*2816 + b*32 + side*16 + lane]) : 0;
+                }
+            for (int j = 0; j < 2; ++j) {
+                int8 wg = xe_gate_up_weights(gate_q, gate_d, column + j*16, b, side);
+                int8 wu = xe_gate_up_weights(up_q, up_d, column + j*16, b, side);
+                for (int r = 0; r < row_blocks; ++r) {
+                    gate[r][j] = intel_sub_group_f16_f16_matrix_mad_k16(x[r], wg, gate[r][j]);
+                    up[r][j] = intel_sub_group_f16_f16_matrix_mad_k16(x[r], wu, up[r][j]);
+                }
+            }
+        }
+    }
+    for (int r = 0; r < 8 * row_blocks && row + r < limit; ++r)
+        for (int j = 0; j < 2; ++j) {
+            size_t dest = (size_t)(row+r)*columns + column + j*16;
+            output[dest] = xe_gate_up_activation(gate[r/8][j][r%8], up[r/8][j][r%8]);
+        }
+}
+
+/* A routed subgroup with at most eight live rows needs one M8 band. */
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(64,1,1)))
+__kernel void xe_f16_routed_gate_up(__global const uchar *gate_q, __global const half *gate_d,
+                             __global const uchar *up_q, __global const half *up_d,
+                             __global const half *input, __global half *output,
+                             __global const int2 *tiles, __global const int *offsets,
+                             int columns, int expert_stride) {
+    int row_base = get_group_id(0) * 32, limit = 512;
+    if (expert_stride) {
+        int2 tile = tiles[get_group_id(0)];
+        if (tile.x < 0) return;
+        size_t groups = (size_t)tile.x * expert_stride / 8 * 88;
+        gate_q += groups * 128;
+        up_q += groups * 128;
+        gate_d += groups * 8;
+        up_d += groups * 8;
+        row_base = tile.y;
+        limit = offsets[tile.x + 1];
+    }
+    int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+    int row = row_base + (sg / 2) * 16;
+    int column = get_group_id(1) * 64 + (sg % 2) * 32 + lane;
+    if (row >= limit) return;
+    if (limit - row <= 8)
+        xe_f16_gate_up_tile(gate_q, gate_d, up_q, up_d, input, output, row, limit, column, columns, lane, 1);
+    else
+        xe_f16_gate_up_tile(gate_q, gate_d, up_q, up_d, input, output, row, limit, column, columns, lane, 2);
+}
