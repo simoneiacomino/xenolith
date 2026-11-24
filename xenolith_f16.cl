@@ -358,6 +358,19 @@ __kernel void xe_f16_gate_up(__global const uchar *gate_q, __global const half *
         }
 }
 
+#ifdef XE_F16_BLOCK_READ_2D
+void __attribute__((overloadable)) intel_sub_group_2d_block_read_16b_8r16x1c(
+        __global void *, int, int, int, int2, __private ushort *);
+
+static inline short8 xe_f16_read_8x16(__global const half *input, int pitch_bytes,
+                                     int rows, int x, int y) {
+    short8 values;
+    intel_sub_group_2d_block_read_16b_8r16x1c((__global void *)input,
+        pitch_bytes, rows, pitch_bytes, (int2)(x, y), (__private ushort *)&values);
+    return values;
+}
+#endif
+
 static inline __attribute__((always_inline)) void xe_f16_gate_up_tile(
         __global const uchar *gate_q, __global const half *gate_d,
         __global const uchar *up_q, __global const half *up_d,
@@ -380,11 +393,19 @@ static inline __attribute__((always_inline)) void xe_f16_gate_up_tile(
         #pragma unroll
         for (int side = 0; side < 2; ++side) {
             short8 x[2];
-            for (int r = 0; r < row_blocks; ++r)
+            for (int r = 0; r < row_blocks; ++r) {
+#ifdef XE_F16_BLOCK_READ_2D
+                if (half_unpack) {
+                    /* The packed expert ends at limit. The surface returns zero for later rows. */
+                    x[r] = xe_f16_read_8x16(input, 2816 * 2, limit, b * 32 + side * 16, row + r * 8);
+                    continue;
+                }
+#endif
                 for (int i = 0; i < 8; ++i) {
                     int m = row + r*8 + i;
                     x[r][i] = m < limit ? as_short(input[(size_t)m*2816 + b*32 + side*16 + lane]) : 0;
                 }
+            }
             for (int j = 0; j < 2; ++j) {
                 int8 wg = half_unpack ? xe_gate_up_unpack_half(packed_gate[j], side)
                                       : xe_gate_up_weights(gate_q, gate_d, column + j*16, b, side);
@@ -454,11 +475,6 @@ __kernel void xe_f16_routed_gate_up_half(__global const uchar *gate_q, __global 
                                columns, expert_stride, 1);
 }
 
-#ifdef XE_F16_BLOCK_READ_2D
-void __attribute__((overloadable)) intel_sub_group_2d_block_read_16b_8r16x1c(
-        __global void *, int, int, int, int2, __private ushort *);
-#endif
-
 /* Four SG16s produce different rows of the same 32 output columns.
  * Each subgroup unpacks one K32 block for all four consumers. */
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -504,10 +520,8 @@ __kernel void xe_f16_q4_dense_slm_half(__global const uchar *wq, __global const 
                 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
 #ifdef XE_F16_BLOCK_READ_2D
-                    intel_sub_group_2d_block_read_16b_8r16x1c(
-                        (__global void *)activation, blocks * 64, rows, blocks * 64,
-                        (int2)((first + t) * 32 + side * 16, row + i * 8),
-                        (__private ushort *)&a[i]);
+                    a[i] = xe_f16_read_8x16(activation, blocks * 64, rows,
+                        (first + t) * 32 + side * 16, row + i * 8);
 #else
                     for (int r = 0; r < 8; ++r) {
                         size_t m = row + i * 8 + r;
