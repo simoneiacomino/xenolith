@@ -630,7 +630,8 @@ static int layer_f16_gate_up(xe_engine *e, int rows) {
     size_t bytes = xe_prefill_workspace_layout_rows(&w, NULL, rows, 1);
     void *memory = xe_alloc(e, bytes, XE_MEM_SHARED);
     xe_prefill_workspace_layout_rows(&w, memory, rows, 1);
-    int shared = rows == 512;
+    int shared = rows == 512 || (e->gpu.f16_shared_gate_up_2d &&
+                                 xe_f16_block_read_surface(w.dense_input.hf, rows, XE_EMBD / 32));
     int routed = xe_prefill_f16_routes(&w.routes, rows, xe_prefill_route_tile_rows(rows));
     uint64_t shared_before = e->gpu.shared_gate_up_calls;
     uint64_t routed_before = e->gpu.routed_gate_up_calls;
@@ -704,6 +705,7 @@ int main(int argc, char **argv) {
     int ok = layer_run(e, 0, rows) & layer_run(e, 5, rows);
     if (e->gpu.f16_module) {
         ok &= layer_f16_gate_up(e, 39);
+        ok &= layer_f16_gate_up(e, 65);
         ok &= layer_f16_gate_up(e, 512);
     }
     xe_engine_close(e);

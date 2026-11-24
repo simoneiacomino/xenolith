@@ -1,7 +1,4 @@
-#pragma OPENCL EXTENSION cl_khr_fp16 : enable
-/* The offline compiler emits an import. The device compiler resolves it. */
-float8 __attribute__((overloadable))
-intel_sub_group_f16_f16_matrix_mad_k16(short8 a, int8 b, float8 acc);
+#include "xenolith_f16_ops.h"
 
 inline int xe_f16_q4_value(__global const uchar *wq, int n, int b, int k, int blocks) {
     size_t base = ((size_t)(n>>3)*blocks+b)*128;
@@ -256,51 +253,7 @@ __kernel void xe_f16_routed_down_half(__global const uchar *wq, __global const h
     xe_f16_down_body(wq, wd, input, out, tiles, offsets, 1);
 }
 
-typedef struct {
-    uchar16 bytes;
-    half scale;
-} xe_gate_up_q4_block;
-
-inline uchar16 xe_gate_up_bytes(__global const uchar *q, size_t group, int col) {
-    uint4 packed;
-    for (int i = 0; i < 4; ++i)
-        packed[i] = *(__global const uint *)(q + group * 128 + i * 32 + (col & 7) * 4);
-    return as_uchar16(packed);
-}
-
-inline xe_gate_up_q4_block xe_gate_up_load(__global const uchar *q, __global const half *d,
-                                           int col, int block) {
-    size_t group = (size_t)(col >> 3) * 88 + block;
-    return (xe_gate_up_q4_block){ xe_gate_up_bytes(q, group, col), d[group * 8 + (col & 7)] };
-}
-
-inline int8 xe_gate_up_unpack_half(xe_gate_up_q4_block block, int side) {
-    uchar16 nibble = side ? block.bytes >> 4 : block.bytes & (uchar16)15;
-    half16 integer = as_half16((ushort16)0x6400 | convert_ushort16(nibble)) - (half)1032;
-    return as_int8(integer * block.scale);
-}
-
-inline int8 xe_gate_up_weights(__global const uchar *q, __global const half *d,
-                               int col, int block, int side) {
-    size_t group = (size_t)(col >> 3) * 88 + block;
-    uchar16 bytes = xe_gate_up_bytes(q, group, col);
-    uchar16 nibble = side ? bytes >> 4 : bytes & (uchar16)15;
-    int16 values = convert_int16(nibble) - 8;
-    float scale = d[group * 8 + (col & 7)];
-    return as_int8(convert_half16_rte(convert_float16(values) * scale));
-}
-
-inline half xe_gate_up_activation(float gate, float up) {
-    float gelu;
-    if (gate <= -10.f) gelu = 0.f;
-    else if (gate >= 10.f) gelu = gate;
-    else {
-        float x = convert_half(gate);
-        float t = 0.7978845608028654f * (x + 0.044715f*x*x*x);
-        gelu = convert_half(0.5f*x*(1.f+tanh(t)));
-    }
-    return convert_half_rte(gelu * up);
-}
+#include "xenolith_gate_up.h"
 
 /* Four SG16 tiles of M16xN32 cover M32xN64. Both projections reuse the
  * same input fragment, accumulate separately in FP32 and store one FP16 H. */
@@ -357,19 +310,6 @@ __kernel void xe_f16_gate_up(__global const uchar *gate_q, __global const half *
             output[dest] = xe_gate_up_activation(gate[r/8][j][r%8], up[r/8][j][r%8]);
         }
 }
-
-#ifdef XE_F16_BLOCK_READ_2D
-void __attribute__((overloadable)) intel_sub_group_2d_block_read_16b_8r16x1c(
-        __global void *, int, int, int, int2, __private ushort *);
-
-static inline short8 xe_f16_read_8x16(__global const half *input, int pitch_bytes,
-                                     int rows, int x, int y) {
-    short8 values;
-    intel_sub_group_2d_block_read_16b_8r16x1c((__global void *)input,
-        pitch_bytes, rows, pitch_bytes, (int2)(x, y), (__private ushort *)&values);
-    return values;
-}
-#endif
 
 static inline __attribute__((always_inline)) void xe_f16_gate_up_tile(
         __global const uchar *gate_q, __global const half *gate_d,

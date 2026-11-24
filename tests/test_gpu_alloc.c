@@ -78,6 +78,7 @@ ze_result_t ZE_APICALL test_zeMemFree(ze_context_handle_t context, void *p) {
 
 static ze_device_module_flags_t module_flags = ZE_DEVICE_MODULE_FLAG_FP16;
 static int expect_block_read;
+static ze_result_t shared_module_result;
 static uint32_t dpas_flags, block_flags, subgroup = 16, group_size = 256;
 static unsigned module_loads, kernel_loads, modules_destroyed, kernels_destroyed;
 static ze_result_t module_result;
@@ -138,6 +139,11 @@ ze_result_t ZE_APICALL test_zeModuleCreate(
         assert(desc->pInputModule == (expect_block_read ? _binary_xenolith_f16_2d_spv_start :
                                                           _binary_xenolith_f16_spv_start));
         assert(!*desc->pBuildFlags);
+    } else if (desc->pInputModule == _binary_xenolith_shared_gate_up_spv_start) {
+        assert(expect_block_read && module_loads == 1 && desc->inputSize > 0 && !*desc->pBuildFlags);
+        module_loads++;
+        if (shared_module_result == ZE_RESULT_SUCCESS) *out = (ze_module_handle_t)(uintptr_t)3;
+        return shared_module_result;
     } else {
         assert(module_loads == 1 && desc->pInputModule == _binary_xenolith_attention_spv_start);
         assert(!strcmp(desc->pBuildFlags, xe_three_stage_build_flags));
@@ -149,6 +155,12 @@ ze_result_t ZE_APICALL test_zeModuleCreate(
 
 ze_result_t ZE_APICALL test_zeKernelCreate(
         ze_module_handle_t module, const ze_kernel_desc_t *desc, ze_kernel_handle_t *out) {
+    if ((uintptr_t)module == 3) {
+        assert(!strcmp(desc->pKernelName, "xe_f16_shared_gate_up_2d"));
+        *out = (ze_kernel_handle_t)(uintptr_t)14;
+        kernel_loads++;
+        return ZE_RESULT_SUCCESS;
+    }
     const char *names[] = {
         "xe_f16_q4_dense", "xe_f16_q4_dense_m512_half", "xe_f16_q4_dense_tail_half", "xe_f16_q4_descriptors", "xe_f16_descriptor_args",
         "xe_f16_gate_up", "xe_f16_routed_gate_up_half", "xe_f16_expert_tiles", "xe_f16_routed_down_half",
@@ -161,7 +173,7 @@ ze_result_t ZE_APICALL test_zeKernelCreate(
 
 ze_result_t ZE_APICALL test_zeKernelSetGroupSize(
         ze_kernel_handle_t kernel, uint32_t x, uint32_t y, uint32_t z) {
-    uint32_t widths[] = {64, 64, 64, 64, 64, 64, 64, 1, 64, 64, 64, 256, 64};
+    uint32_t widths[] = {64, 64, 64, 64, 64, 64, 64, 1, 64, 64, 64, 256, 64, 128};
     assert((uintptr_t)kernel >= 1 && (uintptr_t)kernel <= sizeof widths / sizeof *widths);
     assert(x == widths[(uintptr_t)kernel - 1] && y == 1 && z == 1);
     return ZE_RESULT_SUCCESS;
@@ -175,13 +187,14 @@ ze_result_t ZE_APICALL test_zeKernelGetProperties(
 }
 
 ze_result_t ZE_APICALL test_zeModuleDestroy(ze_module_handle_t module) {
-    assert((uintptr_t)module == 2 && kernels_destroyed == 3);
+    assert(((uintptr_t)module == 2 && kernels_destroyed == 3) ||
+           ((uintptr_t)module == 3 && kernels_destroyed == 1));
     modules_destroyed++;
     return ZE_RESULT_SUCCESS;
 }
 
 ze_result_t ZE_APICALL test_zeKernelDestroy(ze_kernel_handle_t kernel) {
-    assert((uintptr_t)kernel == 11 + kernels_destroyed);
+    assert((uintptr_t)kernel == 11 + kernels_destroyed || (uintptr_t)kernel == 14);
     kernels_destroyed++;
     return ZE_RESULT_SUCCESS;
 }
@@ -296,7 +309,7 @@ static void prefill_capabilities(ze_driver_handle_t driver) {
     ze_device_fp_flags_t fp16_flags;
     const char *reason = xe_gpu_f16_unavailable(&e.gpu, &available, &compute, &fp16_flags);
     assert(!strcmp(reason, "dpas"));  // FP16 alone on Xe-LP.
-    xe_gpu_init_f16(&e, reason, fp16_flags, 0);
+    xe_gpu_init_f16(&e, reason, fp16_flags, 0, &compute);
     assert(!e.gpu.f16_module && !module_loads);
     dpas_flags = XE_INTEL_DP_FLAG_DPAS;
     assert(!strcmp(xe_gpu_f16_unavailable(&e.gpu, &(xe_gpu_extensions){0}, &compute, &fp16_flags), "dpas"));
@@ -330,22 +343,45 @@ static void prefill_capabilities(ze_driver_handle_t driver) {
     assert(pid >= 0);
     if (!pid) {
         module_result = ZE_RESULT_ERROR_MODULE_BUILD_FAILURE;
-        xe_gpu_init_f16(&e, reason, fp16_flags, 0);
+        xe_gpu_init_f16(&e, reason, fp16_flags, 0, &compute);
         _exit(0);
     }
     int status;
     assert(waitpid(pid, &status, 0) == pid);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 1);
-    pid = fork();
-    assert(pid >= 0);
-    if (!pid) {
-        expect_block_read = 1;
-        xe_gpu_init_f16(&e, reason, fp16_flags, XE_INTEL_BLOCK_LOAD);
-        assert(e.gpu.f16_dense_slm && e.gpu.f16_dense_block_read && e.gpu.f16_spv == _binary_xenolith_f16_2d_spv_start);
-        _exit(0);
+    const struct {
+        uint32_t total, width, slm;
+        ze_result_t build;
+        int attempted, loaded;
+    } shared_cases[] = {
+        {64, 64, 32768, ZE_RESULT_SUCCESS, 0, 0},
+        {128, 64, 32768, ZE_RESULT_SUCCESS, 0, 0},
+        {128, 128, 32767, ZE_RESULT_SUCCESS, 0, 0},
+        {128, 128, 32768, ZE_RESULT_SUCCESS, 1, 1},
+        {128, 128, 32768, ZE_RESULT_ERROR_MODULE_BUILD_FAILURE, 1, 0}
+    };
+    for (size_t i = 0; i < sizeof shared_cases / sizeof *shared_cases; i++) {
+        pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            expect_block_read = 1;
+            compute.maxTotalGroupSize = shared_cases[i].total;
+            compute.maxGroupSizeX = shared_cases[i].width;
+            compute.maxSharedLocalMemory = shared_cases[i].slm;
+            shared_module_result = shared_cases[i].build;
+            xe_gpu_init_f16(&e, reason, fp16_flags, XE_INTEL_BLOCK_LOAD, &compute);
+            assert(e.gpu.f16_dense_slm && e.gpu.f16_gate_up && e.gpu.f16_dense_block_read);
+            assert(e.gpu.f16_spv == _binary_xenolith_f16_2d_spv_start);
+            assert(module_loads == 1u + shared_cases[i].attempted);
+            assert(!!e.gpu.shared_gate_up_module == shared_cases[i].loaded);
+            assert(!!e.gpu.f16_shared_gate_up_2d == shared_cases[i].loaded);
+            xe_gpu_destroy_module(e.gpu.shared_gate_up_module, &e.gpu.f16_shared_gate_up_2d, 1);
+            assert(modules_destroyed == (unsigned)shared_cases[i].loaded);
+            _exit(0);
+        }
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
-    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    xe_gpu_init_f16(&e, reason, fp16_flags, 0);
+    xe_gpu_init_f16(&e, reason, fp16_flags, 0, &compute);
     assert(e.gpu.f16_module && e.gpu.f16_dense && e.gpu.f16_grouped && e.gpu.f16_args);
     assert(e.gpu.f16_gate_up && e.gpu.f16_routed_gate_up && e.gpu.f16_expert_tiles && e.gpu.f16_routed_down);
     assert(e.gpu.f16_dense_m512 && e.gpu.f16_dense_tail && e.gpu.f16_dense_slm);

@@ -217,12 +217,12 @@ typedef struct {
     xe_relaxed_limits relaxed_limits;
     ze_command_list_handle_t commands;
     ze_module_handle_t module;
-    ze_module_handle_t f16_module;
+    ze_module_handle_t f16_module, shared_gate_up_module;
     const unsigned char *f16_spv;
     size_t f16_spv_size;
     int f16_dense_block_read;
     ze_kernel_handle_t f16_dense, f16_dense_m512, f16_dense_tail, f16_grouped, f16_args;
-    ze_kernel_handle_t f16_dense_slm;
+    ze_kernel_handle_t f16_dense_slm, f16_shared_gate_up_2d;
     ze_kernel_handle_t f16_gate_up, f16_routed_gate_up, f16_expert_tiles, f16_routed_down;
     uint64_t shared_gate_up_calls, routed_gate_up_calls, routed_down_calls;
     uint64_t f16_dense_calls, f16_dense_m512_calls, f16_dense_tail_calls, common_dense_calls;
@@ -451,6 +451,8 @@ extern const unsigned char _binary_xenolith_f16_spv_start[];
 extern const unsigned char _binary_xenolith_f16_spv_end[];
 extern const unsigned char _binary_xenolith_f16_2d_spv_start[];
 extern const unsigned char _binary_xenolith_f16_2d_spv_end[];
+extern const unsigned char _binary_xenolith_shared_gate_up_spv_start[];
+extern const unsigned char _binary_xenolith_shared_gate_up_spv_end[];
 extern const unsigned char _binary_xenolith_attention_spv_start[];
 extern const unsigned char _binary_xenolith_attention_spv_end[];
 
@@ -774,7 +776,7 @@ static const char *xe_gpu_f16_unavailable(
 static ze_module_handle_t xe_gpu_load_module(xe_engine *e, const char *operation,
                                              const unsigned char *start,
                                              const unsigned char *end,
-                                             const char *flags) {
+                                             const char *flags, int optional) {
     ze_module_desc_t desc = {
         .stype = ZE_STRUCTURE_TYPE_MODULE_DESC,
         .format = ZE_MODULE_FORMAT_IL_SPIRV,
@@ -802,6 +804,9 @@ static ze_module_handle_t xe_gpu_load_module(xe_engine *e, const char *operation
         else
             zeModuleBuildLogDestroy(log);
     }
+    if (optional && (result == ZE_RESULT_ERROR_MODULE_BUILD_FAILURE ||
+                     result == ZE_RESULT_ERROR_UNSUPPORTED_FEATURE))
+        return NULL;
     xe_ze_check(operation, result);
     return module;
 }
@@ -846,7 +851,7 @@ static uint32_t xe_gpu_block_array_flags(xe_gpu *gpu, const xe_gpu_extensions *e
 }
 
 static void xe_gpu_init_f16(xe_engine *e, const char *reason, ze_device_fp_flags_t fp16_flags,
-                            uint32_t block_flags) {
+                            uint32_t block_flags, const ze_device_compute_properties_t *compute) {
     if (!reason) {
         xe_gpu *gpu = &e->gpu;
         int native_unpack = xe_f16_native_unpack(fp16_flags);
@@ -854,7 +859,7 @@ static void xe_gpu_init_f16(xe_engine *e, const char *reason, ze_device_fp_flags
         gpu->f16_spv = block_read ? _binary_xenolith_f16_2d_spv_start : _binary_xenolith_f16_spv_start;
         const unsigned char *end = block_read ? _binary_xenolith_f16_2d_spv_end : _binary_xenolith_f16_spv_end;
         gpu->f16_spv_size = (size_t)(end - gpu->f16_spv);
-        gpu->f16_module = xe_gpu_load_module(e, "zeModuleCreate F16 ALL", gpu->f16_spv, end, "");
+        gpu->f16_module = xe_gpu_load_module(e, "zeModuleCreate F16 ALL", gpu->f16_spv, end, "", 0);
         gpu->f16_dense = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_q4_dense", 64);
         const char *dense_kernel = native_unpack ? "xe_f16_q4_dense_m512_half" : "xe_f16_q4_dense_m512";
         gpu->f16_dense_m512 = xe_gpu_load_xmx_kernel(gpu->f16_module, dense_kernel, 64);
@@ -876,6 +881,16 @@ static void xe_gpu_init_f16(xe_engine *e, const char *reason, ze_device_fp_flags
             gpu->f16_dense_slm = xe_gpu_load_xmx_kernel(gpu->f16_module, "xe_f16_q4_dense_slm_half", 64);
             fprintf(stderr, "XE_QUALITY_DISPATCH dense_slm_activation=%s\n", block_read ? "block-2d" : "scalar");
         }
+        if (block_read && compute->maxTotalGroupSize >= 128 && compute->maxGroupSizeX >= 128 &&
+            compute->maxSharedLocalMemory >= 32 * 1024) {
+            gpu->shared_gate_up_module = xe_gpu_load_module(e, "zeModuleCreate shared gate/up",
+                    _binary_xenolith_shared_gate_up_spv_start, _binary_xenolith_shared_gate_up_spv_end, "", 1);
+            if (gpu->shared_gate_up_module)
+                gpu->f16_shared_gate_up_2d = xe_gpu_load_xmx_kernel(gpu->shared_gate_up_module,
+                        "xe_f16_shared_gate_up_2d", 128);
+        }
+        fprintf(stderr, "XE_QUALITY_DISPATCH shared_gate_up_kernel=%s\n",
+                gpu->f16_shared_gate_up_2d ? "xe_f16_shared_gate_up_2d" : "xe_f16_gate_up");
     }
     fprintf(stderr, "XE_QUALITY_DISPATCH projections=%s reason=%s\n",
             reason ? "common" : "f16-all", reason ? reason : "supported");
@@ -929,7 +944,7 @@ static void xe_three_stage_init(xe_engine *e, uint32_t block_flags,
         stage->module = xe_gpu_load_module(e, "zeModuleCreate three-stage attention",
                                          _binary_xenolith_attention_spv_start,
                                          _binary_xenolith_attention_spv_end,
-                                         xe_three_stage_build_flags);
+                                         xe_three_stage_build_flags, 0);
         const char *const names[] = {"qk", "softmax", "pv"};
         for (size_t i = 0; i < sizeof names / sizeof *names; i++)
             stage->kernels[i] = xe_gpu_load_xmx_kernel(stage->module, names[i],
@@ -1019,9 +1034,9 @@ static void xe_gpu_init(xe_engine *e) {
     const char *f16_unavailable = xe_gpu_f16_unavailable(&e->gpu, &extensions, &compute, &fp16_flags);
     e->gpu.module = xe_gpu_load_module(e, "zeModuleCreate common",
                                       _binary_xenolith_gpu_spv_start,
-                                      _binary_xenolith_gpu_spv_end, "");
+                                      _binary_xenolith_gpu_spv_end, "", 0);
     uint32_t block_flags = f16_unavailable ? 0 : xe_gpu_block_array_flags(&e->gpu, &extensions);
-    xe_gpu_init_f16(e, f16_unavailable, fp16_flags, block_flags);
+    xe_gpu_init_f16(e, f16_unavailable, fp16_flags, block_flags, &compute);
     xe_three_stage_init(e, block_flags, &compute, f16_unavailable);
 
     e->gpu.vision.module = e->gpu.module;
@@ -1182,6 +1197,7 @@ static void xe_gpu_destroy(xe_engine *e) {
         e->gpu.f16_dense, e->gpu.f16_dense_m512, e->gpu.f16_dense_tail, e->gpu.f16_dense_slm, e->gpu.f16_grouped, e->gpu.f16_args,
         e->gpu.f16_gate_up, e->gpu.f16_routed_gate_up, e->gpu.f16_expert_tiles, e->gpu.f16_routed_down
     };
+    xe_gpu_destroy_module(e->gpu.shared_gate_up_module, &e->gpu.f16_shared_gate_up_2d, 1);
     xe_gpu_destroy_module(e->gpu.f16_module, f16_kernels, sizeof f16_kernels / sizeof *f16_kernels);
     xe_three_stage_destroy(e);
     for (size_t i = 0; i < sizeof e->gpu.vision.kernels / sizeof *e->gpu.vision.kernels; i++)
@@ -2823,33 +2839,39 @@ _Static_assert(XE_EMBD == 2816 && XE_DENSE_FFN == 2112 && XE_EXPERT_FFN == 704 &
                XE_PREFILL_FFN_MAX_ROWS == 512 && XE_EXPERTS == 128, "F16 gate/up geometry");
 
 static void xe_prefill_gate_up_args(ze_kernel_handle_t kernel,
-        const xe_q4 *gate, const xe_q4 *up, const _Float16 *input, _Float16 *output,
-        const int (*tiles)[2], const int *offsets, int columns, int expert_stride) {
+        const xe_q4 *gate, const xe_q4 *up, const _Float16 *input, _Float16 *output) {
     xe_gpu_pointer_arg(kernel, 0, gate->qs);
     xe_gpu_pointer_arg(kernel, 1, gate->d);
     xe_gpu_pointer_arg(kernel, 2, up->qs);
     xe_gpu_pointer_arg(kernel, 3, up->d);
     xe_gpu_pointer_arg(kernel, 4, input);
     xe_gpu_pointer_arg(kernel, 5, output);
-    xe_gpu_pointer_arg(kernel, 6, tiles);
-    xe_gpu_pointer_arg(kernel, 7, offsets);
-    xe_gpu_int_arg(kernel, 8, columns);
-    xe_gpu_int_arg(kernel, 9, expert_stride);
 }
 
 static int xe_prefill_shared_gate_up_append(xe_engine *e, const xe_layer *layer,
                                             xe_prefill_workspace *w, int rows) {
-    ze_kernel_handle_t kernel = e->gpu.f16_gate_up;
-    if (rows != 512 || !kernel || !e->gpu.f16_dense ||
+    if (rows < 1 || rows > XE_PREFILL_FFN_MAX_ROWS || !e->gpu.f16_dense ||
         !w->dense_input.hf || !w->dense_activation.hf ||
         layer->ffn_gate.blocks != XE_EMBD / 32 || layer->ffn_up.blocks != XE_EMBD / 32 ||
         layer->ffn_down.blocks != XE_DENSE_FFN / 32 ||
         w->dense_input.n < rows * XE_EMBD || w->dense_activation.n < rows * XE_DENSE_FFN)
         return 0;
+    int hybrid = e->gpu.f16_shared_gate_up_2d &&
+                 xe_f16_block_read_surface(w->dense_input.hf, rows, layer->ffn_gate.blocks);
+    ze_kernel_handle_t kernel = hybrid ? e->gpu.f16_shared_gate_up_2d : e->gpu.f16_gate_up;
+    if (!kernel || (!hybrid && rows != 512)) return 0;
     xe_prefill_gate_up_args(kernel, &layer->ffn_gate, &layer->ffn_up,
-                            w->dense_input.hf, w->dense_activation.hf,
-                            NULL, NULL, XE_DENSE_FFN, 0);
-    const ze_group_count_t grid = {512 / 32, XE_DENSE_FFN / 64, 1};
+                            w->dense_input.hf, w->dense_activation.hf);
+    if (hybrid) {
+        xe_gpu_int_arg(kernel, 6, rows);
+        xe_gpu_int_arg(kernel, 7, XE_DENSE_FFN);
+    } else {
+        xe_gpu_pointer_arg(kernel, 6, NULL);
+        xe_gpu_pointer_arg(kernel, 7, NULL);
+        xe_gpu_int_arg(kernel, 8, XE_DENSE_FFN);
+        xe_gpu_int_arg(kernel, 9, 0);
+    }
+    const ze_group_count_t grid = {hybrid ? (rows + 63) / 64 : 512 / 32, XE_DENSE_FFN / 64, 1};
     xe_ze_check("zeCommandListAppendLaunchKernel F16 shared gate/up",
                 zeCommandListAppendLaunchKernel(e->gpu.commands, kernel, &grid, NULL, 0, NULL));
     e->gpu.shared_gate_up_calls++;
@@ -2883,8 +2905,11 @@ static int xe_prefill_routed_gate_up_append(xe_engine *e, const xe_layer *layer,
     xe_q4 up = *gate;
     up.qs += (size_t)(XE_EXPERT_FFN / 8) * gate->blocks * 128;
     up.d += (size_t)XE_EXPERT_FFN * gate->blocks;
-    xe_prefill_gate_up_args(kernel, gate, &up, w->packed_moe.hf, w->expert_activation.hf,
-                            route->expert_tiles, route->token_offset, XE_EXPERT_FFN, 2 * XE_EXPERT_FFN);
+    xe_prefill_gate_up_args(kernel, gate, &up, w->packed_moe.hf, w->expert_activation.hf);
+    xe_gpu_pointer_arg(kernel, 6, route->expert_tiles);
+    xe_gpu_pointer_arg(kernel, 7, route->token_offset);
+    xe_gpu_int_arg(kernel, 8, XE_EXPERT_FFN);
+    xe_gpu_int_arg(kernel, 9, 2 * XE_EXPERT_FFN);
     xe_ze_check("zeCommandListAppendLaunchKernelIndirect F16 routed gate/up",
                 zeCommandListAppendLaunchKernelIndirect(e->gpu.commands, kernel, &route->expert_grids->gate_up,
                                                         NULL, 0, NULL));
@@ -4904,6 +4929,13 @@ int xe_engine_vision_artifacts_match(const xe_engine *e, const uint8_t model[32]
            !memcmp(projector, e->vision_model.sha256, 32);
 }
 
+static void xe_hash_f16_modules(format_sha256 *hash, const xe_gpu *gpu) {
+    format_sha256_update(hash, gpu->f16_spv, gpu->f16_spv_size);
+    if (gpu->shared_gate_up_module)
+        format_sha256_update(hash, _binary_xenolith_shared_gate_up_spv_start,
+                (size_t)(_binary_xenolith_shared_gate_up_spv_end - _binary_xenolith_shared_gate_up_spv_start));
+}
+
 int xe_engine_vision_numeric_fingerprint(xe_engine *e,uint8_t out[32]) {
     if(!e||!e->gpu.context||!out)return 0;
     xe_require_owner(e);
@@ -4923,7 +4955,7 @@ int xe_engine_vision_numeric_fingerprint(xe_engine *e,uint8_t out[32]) {
     format_sha256_update(&hash,XE_NUMERIC_SOURCE_HASH,strlen(XE_NUMERIC_SOURCE_HASH));
     format_sha256_update(&hash,XE_NUMERIC_CFLAGS_HASH,strlen(XE_NUMERIC_CFLAGS_HASH));
     if (e->gpu.f16_module)
-        format_sha256_update(&hash, e->gpu.f16_spv, e->gpu.f16_spv_size);
+        xe_hash_f16_modules(&hash, &e->gpu);
     if (e->gpu.three_stage.module) {
         format_sha256_update(&hash, _binary_xenolith_attention_spv_start,
                              (size_t)(_binary_xenolith_attention_spv_end - _binary_xenolith_attention_spv_start));
@@ -7104,7 +7136,7 @@ static void xe_snapshot_fingerprints_init(xe_engine *e) {
     if (e->gpu.f16_module) {
         xe_snapshot_hash_string(&hash, "xenolith-f16-prefill-v1");
         xe_snapshot_hash_string(&hash, XE_NUMERIC_SOURCE_HASH);
-        format_sha256_update(&hash, e->gpu.f16_spv, e->gpu.f16_spv_size);
+        xe_hash_f16_modules(&hash, &e->gpu);
     }
     if (e->gpu.three_stage.module) {
         xe_snapshot_hash_string(&hash, "xenolith-three-stage-attention-v1");
