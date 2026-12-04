@@ -66,7 +66,7 @@ Xenolith targets Intel integrated GPUs based on the Xe architecture, on Linux us
 - **Tested:** a successful Xenolith run has been reported on a system with this device ID. This does not imply validation on every system or driver version.
 - **Untested:** enabled based on expected compatibility, but a successful Xenolith run has not yet been reported. The engine prints a notice and continues initialization.
 
-All IDs below are hexadecimal and use Intel vendor ID `8086`. IDs not listed are not enabled. A compatible driver and sufficient system memory are required. All enabled devices currently use the existing kernels without XMX acceleration.
+All IDs below are hexadecimal and use Intel vendor ID `8086`. IDs not listed are not enabled. A compatible driver and sufficient system memory are required. Xenolith selects prefill kernels automatically based on the GPU’s capabilities and the shape of the prompt. On the Arc B390, it uses Intel’s XMX matrix engines for supported operations. The same executable runs on Iris Xe using the standard GPU kernels.
 
 | GPU platform | GPU architecture | Tested device IDs | Untested device IDs |
 |---|---|---|---|

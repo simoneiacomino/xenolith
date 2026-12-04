@@ -28,25 +28,20 @@ make
 ./xenolith chat
 ```
 
-The build embeds three SPIR-V modules in the executable. The offline compiler
-uses Xe-LP for the common kernels, DG2 for F16 projections and PVC for
-three-stage attention. Level Zero compiles for the selected GPU at startup.
-Xenolith selects the XMX paths automatically based on device capabilities and
-prefill shape. Dense Q4 projections on the F16 path use 32 × 64 workgroup
-tiles for 512-row chunks when the output width is divisible by 64. Shorter
-chunks use the general dense kernel. The specialized kernel decodes Q4
-weights in FP16 on devices that support denormals, infinity, NaN and
-round-to-nearest in FP16. Other XMX devices decode the same tile in FP32.
-Both paths accumulate in FP32. The routed experts fuse the gate and up
-projections with GELU and multiplication. Their down projection reuses the same
-expert row tiles in one indirect launch per layer and FFN chunk. Each workgroup
-covers up to 32 assigned rows and 64 output columns, including partial expert
-tiles. The shared expert uses the fused gate/up kernel for full 512-row FFN
-chunks. Shorter shared chunks use separate
-projections. The three-stage path reserves up to 512 MiB of shared scratch
-across both surfaces when enabled. `make quality-build-info` lists the embedded
-modules. Lines beginning with `XE_QUALITY_DISPATCH` report the selected paths
-and the reasons for using common kernels.
+The executable embeds five SPIR-V modules. The offline compilation targets
+are Xe-LP for the common module, DG2 for the two F16 projection variants and
+the shared gate/up module, and PVC for three-stage attention. Level Zero
+compiles the selected modules for the actual GPU at startup. Xenolith selects
+kernels according to device capabilities and prefill shape. Dense XMX
+projections accumulate in FP32. Routed experts fuse gate and up with GELU
+and multiplication. Their down projection reuses the same expert row tiles
+in one indirect launch per layer and FFN chunk, including partial tiles.
+On devices with 2D block reads and sufficient local memory, the fused shared
+gate/up kernel handles partial chunks as well as full 512-row chunks when its
+input is aligned. The three-stage attention path reserves up to 512 MiB of
+scratch across both surfaces when enabled. `make quality-build-info` lists
+the embedded modules. Lines beginning with `XE_QUALITY_DISPATCH` report the
+selected paths and the reasons for using common kernels.
 
 Configuration is shared with packaged installations. Initialization does not
 download a model or overwrite an existing configuration. Add
