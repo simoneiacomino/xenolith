@@ -58,12 +58,13 @@ python3 installer/tools/build_linux.py --source "$ENGINE_SOURCE" \
 ```
 
 It snapshots the C engine sources and records source hashes, commit, image
-identity, flags and recipe. Ubuntu 24.04 supplies Level Zero development tools
-and `ocloc`; no GPU, host home or Docker socket is mounted inside the build
-container. `ocloc` emits SPIR-V and the user's Intel runtime compiles GPU code
-at startup. The CPU baseline remains x86-64-v3 plus AVX-VNNI. The image contains
-no client or Rust toolchain. This userspace baseline does not certify every
-Linux distribution, kernel, GPU or driver.
+identity, flags and recipe. The Ubuntu 24.04 image uses the distribution's
+Level Zero headers and the same pinned Intel offline compiler packages as CI.
+The build container runs without a GPU, the host home or the Docker socket.
+`ocloc` emits SPIR-V and the user's Intel runtime compiles GPU code at
+startup. The CPU baseline remains x86-64-v3 plus AVX-VNNI. The image
+contains no client or Rust toolchain. This userspace baseline does not
+certify every Linux distribution, kernel, GPU or driver.
 
 Create the engine release archive with `installer/tools/package_engine.py` as
 described by its `--help`. For a candidate that can be promoted by the release

@@ -78,7 +78,8 @@ class BuildProfiles(unittest.TestCase):
 
     def test_docker_image_contains_only_engine_toolchain(self):
         recipe = (TOOLS.parent / 'packaging/Dockerfile.ubuntu24').read_text()
-        self.assertIn('libze-dev intel-ocloc', recipe)
+        self.assertIn('libze-dev', recipe)
+        self.assertIn('sh /usr/local/share/xenolith/install-ocloc-ubuntu24.sh', recipe)
         for forbidden in ('rust:', 'cargo', 'rustup', 'libasound', 'protobuf', 'libssl-dev', 'libcap-dev'):
             self.assertNotIn(forbidden, recipe)
 

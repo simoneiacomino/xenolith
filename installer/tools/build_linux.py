@@ -49,7 +49,6 @@ def main():
     shutil.copy2(source / 'LICENSE.md', work / 'LICENSE.md')
     script = f'''set -eu
 cd /work/source
-# Ubuntu's ocloc23 spells the Xe-LP feature baseline tgllp, not xe-lp.
 # Emit portable SPIR-V; native GPU code is still compiled at engine startup.
 make -j2 OCLOC_DEVICE=tgllp "BASE_CFLAGS={ENGINE_CFLAGS}" "BUILD_COMMIT=$BUILD_COMMIT-local" xenolith
 mkdir -p /work/artifact/bin

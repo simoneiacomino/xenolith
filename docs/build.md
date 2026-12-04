@@ -7,6 +7,19 @@ and Level Zero runtime dependencies:
 sudo pacman -S --needed gcc make binutils coreutils level-zero-headers level-zero-loader intel-compute-runtime
 ```
 
+On Ubuntu 24.04 x86-64, CI and release builds use Intel's pinned offline
+compiler to build all five kernel modules with OpenCL C 3.0. Install the
+build dependencies with the same recipe when building from source:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends build-essential binutils ca-certificates curl libze-dev
+sudo sh installer/packaging/install-ocloc-ubuntu24.sh
+```
+
+Running the packaged executable requires the Level Zero loader and a
+compatible Intel GPU driver. The offline compiler is a build dependency.
+
 Get Unsloth's [Gemma 4 26B-A4B IT QAT UD-Q4_K_XL GGUF](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/blob/main/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf), then build and configure Xenolith:
 
 ```sh
