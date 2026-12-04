@@ -19,8 +19,8 @@ The maintained text fidelity path is [tools/quality](../tools/quality/README.md)
 exact represented GGUF weights, a streamed **Google FP64** reference, frozen
 corpus, immutable full-vocabulary archives, and a driver built from the current
 Xenolith checkout. The [shared fixture suite](../tools/quality/fixtures/README.md)
-commits exact inputs, shared Google logits and a named llama.cpp Vulkan
-baseline for each of Panther Lake and Raptor Lake directly in the repository. It
+commits exact inputs, shared Google logits and named llama.cpp Vulkan
+baselines for Panther Lake and Raptor Lake directly in the repository. It
 trusts the pinned Google producer and applies a zero-margin relative acceptance
 criterion to the equally weighted mean across families in the finite public
 corpus. Individual family/position regressions remain visible as nonblocking
@@ -48,9 +48,29 @@ model=/absolute/path/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf
 run=/absolute/path/new-candidate
 /tmp/xe-quality/bin/xe-quality-backend --source . --model "$model" --output "$run/backend.json"
 make check-quality-fixtures PYTHON=/tmp/xe-quality/bin/python MODEL="$model" \
-  BACKEND_CONFIG="$run/backend.json" QUALITY_BASELINE=panther-vulkan \
+  BACKEND_CONFIG="$run/backend.json" QUALITY_BASELINE=panther-vulkan-fa-off \
   QUALITY_OUTPUT="$run/comparison"
 ```
+
+On Panther, select `panther-vulkan-fa-off` for the primary numerical comparison.
+Select `panther-vulkan-fa-on` to compare the same candidate with Flash Attention
+enabled. Both profiles use llama.cpp `b052049276778d47eb216739c9e1537d764c5585`
+and cover the same eight inputs and 23 positions. To check the second profile
+against an existing capture, run
+
+```sh
+/tmp/xe-quality/bin/xe-quality-fixtures evaluate --fixtures tools/quality/fixtures/gemma4 \
+  --capture "$run/comparison" --baseline panther-vulkan-fa-on
+```
+
+To build a new Panther capture with the maintained Vulkan driver, pass
+`--source-commit b052049276778d47eb216739c9e1537d764c5585` and
+`--flash-attn off` or `--flash-attn on` to `xe-quality-llama-backend`.
+The historical `panther-vulkan` and `raptor-vulkan` profiles use `f0458bd05` with
+Flash Attention disabled. The fixture manifest records the build and device for
+each profile. The exact Panther acquisition sources are the
+[driver](../tools/quality/fixtures/producers/llama_driver-a304751f.cpp) and
+[attention configuration](../tools/quality/fixtures/producers/refresh_fa.h).
 
 Use the exact GGUF whose SHA256 is pinned in the suite's corpus manifest.
 Check the host GPU with `./xenolith check-device` after building the CLI, and

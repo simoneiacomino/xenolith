@@ -1309,6 +1309,452 @@
           "sha256": "49259b028f19650ab4ff2aca98f9ae3f8a73e06ddcb3ad581abdc5b067ea821e"
         }
       }
+    },
+    "panther-vulkan-fa-off": {
+      "cases": [
+        "cpython-base-events-8192",
+        "instruction-json",
+        "italian-accordion",
+        "manzoni-promessi-sposi-16384",
+        "manzoni-promessi-sposi-8192",
+        "python-close-elements",
+        "wiki-du-fu",
+        "wiki-frank-headlam"
+      ],
+      "profiles": [
+        {
+          "profile": "vulkan",
+          "configuration": {
+            "devices": [
+              "Vulkan0"
+            ],
+            "n_gpu_layers": 999,
+            "n_ctx": "per-case context",
+            "n_batch": 1024,
+            "n_ubatch": 1024,
+            "n_seq_max": 1,
+            "n_threads": 8,
+            "n_threads_batch": 8,
+            "type_k": "F16",
+            "type_v": "F16",
+            "split_mode": "NONE",
+            "main_gpu": 0,
+            "use_extra_bufts": true,
+            "swa_full": true,
+            "kv_unified": true,
+            "no_perf": true,
+            "offload_kqv": true,
+            "op_offload": true,
+            "flash_attn_type": "OFF"
+          },
+          "toolchain": {
+            "gcc": "gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+            "g++": "g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+            "cmake": "cmake version 4.2.3",
+            "glslc": "shaderc 2026.1-1"
+          },
+          "platform": "Linux 7.0.0-43-generic #43-Ubuntu SMP PREEMPT_DYNAMIC Fri Oct 23 13:25:25 UTC 2026 x86_64 GNU/Linux",
+          "cpu": {
+            "model name": "Intel(R) Core(TM) Ultra X7 358H"
+          },
+          "affinity": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "cmake_options": [
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DGGML_VULKAN=ON",
+            "-DGGML_NATIVE=ON",
+            "-DBUILD_SHARED_LIBS=OFF",
+            "-DLLAMA_BUILD_COMMON=OFF",
+            "-DLLAMA_BUILD_TOOLS=OFF",
+            "-DLLAMA_BUILD_TESTS=OFF",
+            "-DLLAMA_BUILD_EXAMPLES=OFF",
+            "-DLLAMA_BUILD_APP=OFF",
+            "-DLLAMA_BUILD_MTMD=OFF",
+            "-DLLAMA_BUILD_SERVER=OFF",
+            "-DGGML_BACKEND_DL=OFF",
+            "-DGGML_BLAS=OFF",
+            "-DGGML_SYCL=OFF",
+            "-DGGML_CUDA=OFF"
+          ],
+          "wrapper_sha256": "a304751f9b29d30c31bf2ce6d59bc0fcc6e2d5c3fd7069949c33f1463edfd638",
+          "source_archive_sha256": "04e09893c7049b67bbffaad8f8280c8c8ede5b83a39abb0e48f2582b62dc88d6",
+          "vulkan_runtime": {
+            "identity": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1"
+            ],
+            "mapped_files": []
+          },
+          "environment": {
+            "OMP_DYNAMIC": "FALSE",
+            "OMP_NUM_THREADS": "8",
+            "OPENBLAS_NUM_THREADS": "8",
+            "VULKAN_REFRESH_FA": "off"
+          },
+          "backend": "llama.cpp Vulkan",
+          "source_commit": "b052049276778d47eb216739c9e1537d764c5585",
+          "driver_sha256": "9477dfedaf9ded714716c98feb1ad83b0b8087bce9c973fbc7c30db710544909",
+          "verified_repetitions": 3,
+          "repeatability": "bitwise",
+          "effective_dispatch": {
+            "wiki-du-fu": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=off, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 5376",
+              "llama_context: n_batch               = 1024",
+              "llama_context: n_ubatch              = 1024",
+              "llama_context: flash_attn            = disabled"
+            ],
+            "wiki-frank-headlam": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=off, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 2048",
+              "llama_context: n_batch               = 1024",
+              "llama_context: n_ubatch              = 1024",
+              "llama_context: flash_attn            = disabled"
+            ],
+            "instruction-json": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=off, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 256",
+              "llama_context: n_batch               = 64",
+              "llama_context: n_ubatch              = 64",
+              "llama_context: flash_attn            = disabled"
+            ],
+            "python-close-elements": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=off, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 256",
+              "llama_context: n_batch               = 132",
+              "llama_context: n_ubatch              = 132",
+              "llama_context: flash_attn            = disabled"
+            ],
+            "italian-accordion": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=off, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 256",
+              "llama_context: n_batch               = 206",
+              "llama_context: n_ubatch              = 206",
+              "llama_context: flash_attn            = disabled"
+            ],
+            "manzoni-promessi-sposi-8192": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=off, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 8192",
+              "llama_context: n_batch               = 1024",
+              "llama_context: n_ubatch              = 1024",
+              "llama_context: flash_attn            = disabled"
+            ],
+            "cpython-base-events-8192": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=off, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 8192",
+              "llama_context: n_batch               = 1024",
+              "llama_context: n_ubatch              = 1024",
+              "llama_context: flash_attn            = disabled"
+            ],
+            "manzoni-promessi-sposi-16384": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=off, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 16384",
+              "llama_context: n_batch               = 1024",
+              "llama_context: n_ubatch              = 1024",
+              "llama_context: flash_attn            = disabled"
+            ]
+          },
+          "wrapper_headers_sha256": {
+            "refresh_fa.h": "8432488d9dc6f16fc79d469e70c7c3c15e22898c338bbad022e55a92afb6b93e"
+          }
+        }
+      ],
+      "arrays": {
+        "wiki-du-fu": {
+          "path": "llama/panther-vulkan-fa-off/wiki-du-fu.npy",
+          "sha256": "3861f95d15cfcbcb4c1ea5434f0c066d4f424472a30eefb47066fb47d0f59e6c"
+        },
+        "wiki-frank-headlam": {
+          "path": "llama/panther-vulkan-fa-off/wiki-frank-headlam.npy",
+          "sha256": "5461ec21adbc19e479d3669480e7c16c06040bc7db33940f36b95974db3d25d4"
+        },
+        "instruction-json": {
+          "path": "llama/panther-vulkan-fa-off/instruction-json.npy",
+          "sha256": "a85ec165372351de6a250b264a8e8d4b232eeb38915324cfabbf8985ad578ef2"
+        },
+        "python-close-elements": {
+          "path": "llama/panther-vulkan-fa-off/python-close-elements.npy",
+          "sha256": "ec4e54090a78bc9234d2eb509628d1f25215844b6621e39c863599817542596a"
+        },
+        "italian-accordion": {
+          "path": "llama/panther-vulkan-fa-off/italian-accordion.npy",
+          "sha256": "b091e69a6fe28e4ec8720d7e621ca355f5913e9e8a6913f84f9dfa1af6090dba"
+        },
+        "manzoni-promessi-sposi-8192": {
+          "path": "llama/panther-vulkan-fa-off/manzoni-promessi-sposi-8192.npy",
+          "sha256": "60433b7ef97f8913dec58c87cc55ab2235357343ee072b04b3e8ed758fe9bb32"
+        },
+        "cpython-base-events-8192": {
+          "path": "llama/panther-vulkan-fa-off/cpython-base-events-8192.npy",
+          "sha256": "c20d8954aa1ce436e5081982d81b126cd4bc3dbfca061e386b6f83cd45d7afcc"
+        },
+        "manzoni-promessi-sposi-16384": {
+          "path": "llama/panther-vulkan-fa-off/manzoni-promessi-sposi-16384.npy",
+          "sha256": "af342935f8b6d94b93df213a2cafb2b9ac2be63432a4a306796214f04a2b811e"
+        }
+      }
+    },
+    "panther-vulkan-fa-on": {
+      "cases": [
+        "cpython-base-events-8192",
+        "instruction-json",
+        "italian-accordion",
+        "manzoni-promessi-sposi-16384",
+        "manzoni-promessi-sposi-8192",
+        "python-close-elements",
+        "wiki-du-fu",
+        "wiki-frank-headlam"
+      ],
+      "profiles": [
+        {
+          "profile": "vulkan",
+          "configuration": {
+            "devices": [
+              "Vulkan0"
+            ],
+            "n_gpu_layers": 999,
+            "n_ctx": "per-case context",
+            "n_batch": 1024,
+            "n_ubatch": 1024,
+            "n_seq_max": 1,
+            "n_threads": 8,
+            "n_threads_batch": 8,
+            "type_k": "F16",
+            "type_v": "F16",
+            "split_mode": "NONE",
+            "main_gpu": 0,
+            "use_extra_bufts": true,
+            "swa_full": true,
+            "kv_unified": true,
+            "no_perf": true,
+            "offload_kqv": true,
+            "op_offload": true,
+            "flash_attn_type": "ON"
+          },
+          "toolchain": {
+            "gcc": "gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+            "g++": "g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+            "cmake": "cmake version 4.2.3",
+            "glslc": "shaderc 2026.1-1"
+          },
+          "platform": "Linux 7.0.0-43-generic #43-Ubuntu SMP PREEMPT_DYNAMIC Fri Oct 23 13:25:25 UTC 2026 x86_64 GNU/Linux",
+          "cpu": {
+            "model name": "Intel(R) Core(TM) Ultra X7 358H"
+          },
+          "affinity": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "cmake_options": [
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DGGML_VULKAN=ON",
+            "-DGGML_NATIVE=ON",
+            "-DBUILD_SHARED_LIBS=OFF",
+            "-DLLAMA_BUILD_COMMON=OFF",
+            "-DLLAMA_BUILD_TOOLS=OFF",
+            "-DLLAMA_BUILD_TESTS=OFF",
+            "-DLLAMA_BUILD_EXAMPLES=OFF",
+            "-DLLAMA_BUILD_APP=OFF",
+            "-DLLAMA_BUILD_MTMD=OFF",
+            "-DLLAMA_BUILD_SERVER=OFF",
+            "-DGGML_BACKEND_DL=OFF",
+            "-DGGML_BLAS=OFF",
+            "-DGGML_SYCL=OFF",
+            "-DGGML_CUDA=OFF"
+          ],
+          "wrapper_sha256": "a304751f9b29d30c31bf2ce6d59bc0fcc6e2d5c3fd7069949c33f1463edfd638",
+          "source_archive_sha256": "04e09893c7049b67bbffaad8f8280c8c8ede5b83a39abb0e48f2582b62dc88d6",
+          "vulkan_runtime": {
+            "identity": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1"
+            ],
+            "mapped_files": []
+          },
+          "environment": {
+            "OMP_DYNAMIC": "FALSE",
+            "OMP_NUM_THREADS": "8",
+            "OPENBLAS_NUM_THREADS": "8",
+            "VULKAN_REFRESH_FA": "on"
+          },
+          "backend": "llama.cpp Vulkan",
+          "source_commit": "b052049276778d47eb216739c9e1537d764c5585",
+          "driver_sha256": "9477dfedaf9ded714716c98feb1ad83b0b8087bce9c973fbc7c30db710544909",
+          "verified_repetitions": 3,
+          "repeatability": "bitwise",
+          "effective_dispatch": {
+            "wiki-du-fu": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=on, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 5376",
+              "llama_context: n_batch               = 1024",
+              "llama_context: n_ubatch              = 1024",
+              "llama_context: flash_attn            = enabled",
+              "resolve_fused_ops: layer 0 is assigned to device Vulkan0 but Flash Attention over K/V rows is assigned to device CPU (usually due to missing support)",
+              "resolve_fused_ops: Flash Attention over K/V rows not supported, set to disabled"
+            ],
+            "wiki-frank-headlam": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=on, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 2048",
+              "llama_context: n_batch               = 1024",
+              "llama_context: n_ubatch              = 1024",
+              "llama_context: flash_attn            = enabled",
+              "resolve_fused_ops: layer 0 is assigned to device Vulkan0 but Flash Attention over K/V rows is assigned to device CPU (usually due to missing support)",
+              "resolve_fused_ops: Flash Attention over K/V rows not supported, set to disabled"
+            ],
+            "instruction-json": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=on, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 256",
+              "llama_context: n_batch               = 64",
+              "llama_context: n_ubatch              = 64",
+              "llama_context: flash_attn            = enabled",
+              "resolve_fused_ops: layer 0 is assigned to device Vulkan0 but Flash Attention over K/V rows is assigned to device CPU (usually due to missing support)",
+              "resolve_fused_ops: Flash Attention over K/V rows not supported, set to disabled"
+            ],
+            "python-close-elements": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=on, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 256",
+              "llama_context: n_batch               = 132",
+              "llama_context: n_ubatch              = 132",
+              "llama_context: flash_attn            = enabled",
+              "resolve_fused_ops: layer 0 is assigned to device Vulkan0 but Flash Attention over K/V rows is assigned to device CPU (usually due to missing support)",
+              "resolve_fused_ops: Flash Attention over K/V rows not supported, set to disabled"
+            ],
+            "italian-accordion": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=on, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 256",
+              "llama_context: n_batch               = 206",
+              "llama_context: n_ubatch              = 206",
+              "llama_context: flash_attn            = enabled",
+              "resolve_fused_ops: layer 0 is assigned to device Vulkan0 but Flash Attention over K/V rows is assigned to device CPU (usually due to missing support)",
+              "resolve_fused_ops: Flash Attention over K/V rows not supported, set to disabled"
+            ],
+            "manzoni-promessi-sposi-8192": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=on, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 8192",
+              "llama_context: n_batch               = 1024",
+              "llama_context: n_ubatch              = 1024",
+              "llama_context: flash_attn            = enabled",
+              "resolve_fused_ops: layer 0 is assigned to device Vulkan0 but Flash Attention over K/V rows is assigned to device CPU (usually due to missing support)",
+              "resolve_fused_ops: Flash Attention over K/V rows not supported, set to disabled"
+            ],
+            "cpython-base-events-8192": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=on, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 8192",
+              "llama_context: n_batch               = 1024",
+              "llama_context: n_ubatch              = 1024",
+              "llama_context: flash_attn            = enabled",
+              "resolve_fused_ops: layer 0 is assigned to device Vulkan0 but Flash Attention over K/V rows is assigned to device CPU (usually due to missing support)",
+              "resolve_fused_ops: Flash Attention over K/V rows not supported, set to disabled"
+            ],
+            "manzoni-promessi-sposi-16384": [
+              "XE_QUALITY_VULKAN device=Vulkan0 description=Intel(R) Graphics (PTL) vendor_id=32902 device_id=45184 driver_version=109051912 api_version=4211023 physical_type=1",
+              "load_tensors: offloaded 31/31 layers to GPU",
+              "Vulkan FA requested=on, K/V=f16, full layer and KQV/op offload",
+              "llama_context: n_ctx                 = 16384",
+              "llama_context: n_batch               = 1024",
+              "llama_context: n_ubatch              = 1024",
+              "llama_context: flash_attn            = enabled",
+              "resolve_fused_ops: layer 0 is assigned to device Vulkan0 but Flash Attention over K/V rows is assigned to device CPU (usually due to missing support)",
+              "resolve_fused_ops: Flash Attention over K/V rows not supported, set to disabled"
+            ]
+          },
+          "wrapper_headers_sha256": {
+            "refresh_fa.h": "8432488d9dc6f16fc79d469e70c7c3c15e22898c338bbad022e55a92afb6b93e"
+          }
+        }
+      ],
+      "arrays": {
+        "wiki-du-fu": {
+          "path": "llama/panther-vulkan-fa-on/wiki-du-fu.npy",
+          "sha256": "5e9847ed96a8b501b346f9620891af65246fb632dda20b25a9b4cb26dc8e238c"
+        },
+        "wiki-frank-headlam": {
+          "path": "llama/panther-vulkan-fa-on/wiki-frank-headlam.npy",
+          "sha256": "ceaa7bcf21f87fae52d8f8f8fa43c098777f2dc3981798a9cfe9dba835ced008"
+        },
+        "instruction-json": {
+          "path": "llama/panther-vulkan-fa-on/instruction-json.npy",
+          "sha256": "0c4af4d426fa222d5837dd1ea3fa7d478ce21cd94cfa036e9fae275255004655"
+        },
+        "python-close-elements": {
+          "path": "llama/panther-vulkan-fa-on/python-close-elements.npy",
+          "sha256": "a0263d09f310c79189a68c2358a47c817559e8379e69242ec9358d023384bde4"
+        },
+        "italian-accordion": {
+          "path": "llama/panther-vulkan-fa-on/italian-accordion.npy",
+          "sha256": "505c748a516fa81a20868194077129042bef916ad2f1c671230348cf69a56d61"
+        },
+        "manzoni-promessi-sposi-8192": {
+          "path": "llama/panther-vulkan-fa-on/manzoni-promessi-sposi-8192.npy",
+          "sha256": "e093ceb2c56c047f9035bb1cbe65cc911da505a4ee1f39e48d5eee4dcf5fccf0"
+        },
+        "cpython-base-events-8192": {
+          "path": "llama/panther-vulkan-fa-on/cpython-base-events-8192.npy",
+          "sha256": "8cd0f23f5e3c8e46a5c9337da703b3eec01e247927c84dd5d723c0670813639f"
+        },
+        "manzoni-promessi-sposi-16384": {
+          "path": "llama/panther-vulkan-fa-on/manzoni-promessi-sposi-16384.npy",
+          "sha256": "2648967a55d656ee1abce3adadb9634fb798cadc3e3ab88cd71677d8d6593168"
+        }
+      }
     }
   },
   "acceptance": {
@@ -1326,5 +1772,5 @@
     "direction": "Google||backend",
     "temperature": 1
   },
-  "content_sha256": "eff67bdfbf732e3aba164f012ccccebdca69692a126c88b0c81b2e2483ecdc90"
+  "content_sha256": "d5ac8bcba14e93ed8495e83ab3f7d034999e9a8769af0b55e242133afbe4c065"
 }

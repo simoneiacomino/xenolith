@@ -10,7 +10,7 @@ import numpy as np
 
 from xe_quality.artifacts import manifest_hash
 from xe_quality.fixture_reference import file_hash, load_corpus, write_json
-from xe_quality.fixtures import GROUPED_FIXTURES, LEGACY_ACCEPTANCE, _summarize, evaluate, seal, seal_vulkan, verify, verify_capture, main, capture, check_runtime_environment
+from xe_quality.fixtures import GROUPED_FIXTURES, LEGACY_ACCEPTANCE, _summarize, evaluate, seal, seal_vulkan, verify, verify_capture, main, capture, check_runtime_environment, validate_vulkan_dispatch
 
 
 class FixturesTest(unittest.TestCase):
@@ -469,6 +469,22 @@ class FixturesTest(unittest.TestCase):
             (folder/"capture.json").write_text(json.dumps(receipt))
             with self.assertRaisesRegex(ValueError, "dispatch mismatch"):
                 seal_vulkan(self.suite, [("test-vulkan", folder)], self.root/(name+"-suite"))
+
+    def test_vulkan_fa_on_checks_context_mode_separately_from_kv_row_fusion(self):
+        folder = self.vulkan_capture("on")
+        profile = json.loads((folder/"capture.json").read_text())["backend"]["public_profile"]
+        profile["configuration"]["flash_attn_type"] = "ON"
+        identity = profile["vulkan_runtime"]["identity"][0]
+        marker = "Vulkan FA requested=on, K/V=f16, full layer and KQV/op offload"
+        common = [identity, "load_tensors: offloaded 31/31 layers to GPU", marker,
+                  "resolve_fused_ops: Flash Attention over K/V rows not supported, set to disabled"]
+        enabled = "llama_context: flash_attn = enabled"
+        validate_vulkan_dispatch(profile, {"a": common + [enabled]})
+        for extra in ([], ["llama_context: flash_attn = disabled"],
+                      [enabled, "resolve_fused_ops: Flash Attention not supported, set to disabled"],
+                      [enabled, marker.replace("=on", "=off")]):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "dispatch mismatch"):
+                validate_vulkan_dispatch(profile, {"a": common + extra})
 
     def test_vulkan_incomplete_nonrepeatable_capture_rejected(self):
         for name, mutate in (("short", lambda r: r.update(repetitions=2, runs=r["runs"][:2])),

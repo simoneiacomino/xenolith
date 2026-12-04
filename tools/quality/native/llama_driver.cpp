@@ -122,7 +122,6 @@ int main(int argc, char **argv) {
         if (!model) return 1;
 #ifdef XE_QUALITY_VULKAN
         if (!full_offload) throw std::runtime_error("full Vulkan layer offload was not confirmed");
-        fprintf(stderr, "XE_QUALITY_VULKAN dispatch=full-layer-offload flash_attn=OFF offload_kqv=1 op_offload=1\n");
 #endif
         auto cp = llama_context_default_params();
         cp.n_ctx = capacity;
@@ -144,7 +143,13 @@ int main(int argc, char **argv) {
         cp.kv_unified = true;
         cp.no_perf = true;
 #ifdef XE_QUALITY_VULKAN
+#ifdef XE_QUALITY_FLASH_ATTN_ON
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+#else
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+#endif
+        fprintf(stderr, "XE_QUALITY_VULKAN dispatch=full-layer-offload flash_attn=%s offload_kqv=1 op_offload=1\n",
+                cp.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED ? "ON" : "OFF");
 #else
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
 #endif

@@ -514,7 +514,7 @@ __kernel void xe_prefill_norm_q8(__global const float *input,
                                  __global char *quantized,
                                  __global half *scale,
                                  __global short *sigma,
-                                 int rows, int width) {
+                                 int rows, int width, __global half *hf) {
     int block_count = width / 32;
     int task = get_group_id(0) * 8 + get_sub_group_id();
     int lane = get_sub_group_local_id();
@@ -535,6 +535,10 @@ __kernel void xe_prefill_norm_q8(__global const float *input,
     int q0 = convert_int(round(values[0] * inverse));
     int q1 = convert_int(round(values[1] * inverse));
     size_t base = ((size_t)row * block_count + block) * 32;
+    if (hf) {
+        hf[base + lane] = convert_half_rte(values[0]);
+        hf[base + lane + 16] = convert_half_rte(values[1]);
+    }
     quantized[base + lane] = (char)q0;
     quantized[base + lane + 16] = (char)q1;
     int sum = sub_group_reduce_add(q0 + q1);
@@ -1181,7 +1185,7 @@ __kernel void xe_prefill_heads_q8(__global const float *heads,
                                   __global short *sigma,
                                   int rows,
                                   int head_count,
-                                  int dimension) {
+                                  int dimension, __global half *hf) {
     int width = head_count * dimension;
     int block_count = width / 32;
     int task = get_group_id(0) * 8 + get_sub_group_id();
@@ -1205,6 +1209,10 @@ __kernel void xe_prefill_heads_q8(__global const float *heads,
     int q0 = convert_int(round(scaled0));
     int q1 = convert_int(round(scaled1));
     size_t base = ((size_t)row * block_count + block) * 32;
+    if (hf) {
+        hf[base + lane] = convert_half_rte(value0);
+        hf[base + lane + 16] = convert_half_rte(value1);
+    }
     quantized[base + lane] = (char)q0;
     quantized[base + lane + 16] = (char)q1;
     int sum = sub_group_reduce_add(q0 + q1);
@@ -1311,7 +1319,7 @@ __kernel void xe_prefill_ffn_input_q8(
                                       __global float *router_input,
                                       float router_scale,
                                       int rows,
-                                      int width) {
+                                      int width, __global half *dense_hf, __global half *moe_hf) {
     int block_count = width / 32;
     int task = get_group_id(0) * 8 + get_sub_group_id();
     int lane = get_sub_group_local_id();
@@ -1340,6 +1348,14 @@ __kernel void xe_prefill_ffn_input_q8(
     int moe_q0 = convert_int(round(moe[0] * moe_inverse));
     int moe_q1 = convert_int(round(moe[1] * moe_inverse));
     size_t base = ((size_t)row * block_count + block) * 32;
+    if (dense_hf) {
+        dense_hf[base + lane] = convert_half_rte(dense[0]);
+        dense_hf[base + lane + 16] = convert_half_rte(dense[1]);
+    }
+    if (moe_hf) {
+        moe_hf[base + lane] = convert_half_rte(moe[0]);
+        moe_hf[base + lane + 16] = convert_half_rte(moe[1]);
+    }
     dense_q[base + lane] = (char)dense_q0;
     dense_q[base + lane + 16] = (char)dense_q1;
     moe_q[base + lane] = (char)moe_q0;
@@ -1362,7 +1378,7 @@ __kernel void xe_prefill_geglu_q8(__global const float *gate,
                                   __global half *scale,
                                   __global short *sigma,
                                   int rows,
-                                  int width) {
+                                  int width, __global half *hf) {
     int block_count = width / 32;
     int task = get_group_id(0) * 8 + get_sub_group_id();
     int lane = get_sub_group_local_id();
@@ -1394,6 +1410,10 @@ __kernel void xe_prefill_geglu_q8(__global const float *gate,
     int q0 = convert_int(round(values[0] * inverse));
     int q1 = convert_int(round(values[1] * inverse));
     size_t base = ((size_t)row * block_count + block) * 32;
+    if (hf) {
+        hf[base + lane] = convert_half_rte(values[0]);
+        hf[base + lane + 16] = convert_half_rte(values[1]);
+    }
     quantized[base + lane] = (char)q0;
     quantized[base + lane + 16] = (char)q1;
     int sum = sub_group_reduce_add(q0 + q1);
@@ -1594,7 +1614,7 @@ __kernel void xe_prefill_route_pack(__global const char *source_q,
                                     __global short *packed_s,
                                     __global const int *packed_route,
                                     int blocks,
-                                    int routes) {
+                                    int routes, __global const half *source_hf, __global half *packed_hf) {
     int packed = get_group_id(0);
     int lid = get_local_id(0);
     if (packed >= routes) return;
@@ -1602,6 +1622,10 @@ __kernel void xe_prefill_route_pack(__global const char *source_q,
     for (int k = lid; k < blocks * 32; k += 128)
         packed_q[(size_t)packed * blocks * 32 + k] =
             source_q[(size_t)token * blocks * 32 + k];
+    if (source_hf && packed_hf)
+        for (int k = lid; k < blocks * 32; k += 128)
+            packed_hf[(size_t)packed * blocks * 32 + k] =
+                source_hf[(size_t)token * blocks * 32 + k];
     for (int block = lid; block < blocks; block += 128) {
         packed_d[(size_t)packed * blocks + block] =
             source_d[(size_t)token * blocks + block];
@@ -2171,7 +2195,7 @@ __kernel void xe_prefill_expert_geglu_q8(__global const float *gate_up,
                                          __global half *scale,
                                          __global short *sigma,
                                          int rows,
-                                         int width) {
+                                         int width, __global half *hf) {
     int block_count = width / 32;
     int task = get_group_id(0) * 8 + get_sub_group_id();
     int lane = get_sub_group_local_id();
@@ -2204,6 +2228,10 @@ __kernel void xe_prefill_expert_geglu_q8(__global const float *gate_up,
     int q0 = convert_int(round(values[0] * inverse));
     int q1 = convert_int(round(values[1] * inverse));
     size_t base = ((size_t)row * block_count + block) * 32;
+    if (hf) {
+        hf[base + lane] = convert_half_rte(values[0]);
+        hf[base + lane + 16] = convert_half_rte(values[1]);
+    }
     quantized[base + lane] = (char)q0;
     quantized[base + lane + 16] = (char)q1;
     int sum = sub_group_reduce_add(q0 + q1);

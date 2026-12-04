@@ -22,7 +22,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            build-essential binutils git python3 libze-dev intel-ocloc libigdfcl1 libigc1
+            build-essential binutils ca-certificates curl git python3 libze-dev
+          sudo sh installer/packaging/install-ocloc-ubuntu24.sh
       - name: Compile engine and kernels; run host checks
         run: |
           baseline=$(python3 -c 'import sys; sys.path.insert(0, "installer/tools"); from build_baseline import ENGINE_CFLAGS; print(ENGINE_CFLAGS)')
